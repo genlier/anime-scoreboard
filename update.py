@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 ROOT = Path(__file__).resolve().parent
@@ -20,6 +20,12 @@ POOL_SIZE = 10_000
 BANGUMI_RANK_WINDOW = 250
 DETAIL_BATCH_SIZE = 200
 MAL_FIELDS = 'mean,num_scoring_users,alternative_titles,start_date,media_type,num_episodes,status'
+
+
+class ApiStatusError(RuntimeError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
 
 
 class Api:
@@ -53,20 +59,27 @@ class Api:
         body, _, status = rest.rpartition(b'\n')
         if status == b'404' and missing_ok:
             return None
-        if status in (b'301', b'302', b'303', b'307', b'308') and missing_ok and payload is None:
+        if status in (b'301', b'302', b'303', b'307', b'308') and payload is None:
             target = urlsplit(redirect.decode(errors='replace'))
-            # Follow redirects only to the same API origin and resource type.
             original = urlsplit(url)
-            if (redirect_budget and target.scheme == 'https' and target.netloc == original.netloc
-                    and re.fullmatch(r'/v(?:0/subjects|2/anime)/\d+/?', target.path)):
-                return self.get(target.geturl(), missing_ok=True, redirect_budget=redirect_budget - 1)
-            return None
+            same_origin = target.scheme == 'https' and target.netloc == original.netloc
+            same_ranking_page = (original.path.rstrip('/') == target.path.rstrip('/') == '/v2/anime/ranking'
+                                 and parse_qs(original.query) == parse_qs(target.query))
+            detail_redirect = bool(missing_ok and re.fullmatch(r'/v(?:0/subjects|2/anime)/\d+/?', target.path))
+            if redirect_budget and same_origin and (same_ranking_page or detail_redirect):
+                return self.get(target.geturl(), missing_ok=missing_ok, redirect_budget=redirect_budget - 1)
+            if missing_ok:
+                return None
+            destination = target.hostname or 'no host in Location'
+            raise ApiStatusError(status, f'{host} sent HTTP {status.decode()} redirect to {destination}; '
+                                        f'path match: {original.path.rstrip("/") == target.path.rstrip("/")}; '
+                                        f'query match: {parse_qs(original.query) == parse_qs(target.query)}.')
         if status in (b'401', b'403') and host == 'api.myanimelist.net':
             raise RuntimeError(f'MyAnimeList HTTP {status.decode()}. Check the API application and MAL_CLIENT_ID.')
         if response.returncode and status in (b'', b'000', b'200'):
             raise RuntimeError(f'Direct curl request to {host} failed (curl code {response.returncode}).')
         if status != b'200':
-            raise RuntimeError(f'{host} did not return HTTP 200 (status {status.decode(errors="replace")}).')
+            raise ApiStatusError(status, f'{host} did not return HTTP 200 (status {status.decode(errors="replace")}).')
         return json.loads(body)
 
 
@@ -106,22 +119,49 @@ def ranked_bangumi(api):
     return entries
 
 
-def ranked_mal(api):
+def mal_ranking_page(api, offset, size):
+    query = urlencode({'ranking_type': 'all', 'limit': size, 'offset': offset, 'fields': MAL_FIELDS})
+    return api.get(f'{MAL}/anime/ranking?{query}')['data']
+
+
+def mal_ranking_tail(api):
+    # Use larger supported pages to cut the number of requests for deep ranks.
+    page_size = min(500, POOL_SIZE)
+    while True:
+        tail_offset = (POOL_SIZE - 1) // page_size * page_size
+        tail_size = POOL_SIZE - tail_offset
+        try:
+            tail = mal_ranking_page(api, tail_offset, tail_size)
+        except ApiStatusError as error:
+            if error.status == b'400' and page_size > 100:
+                page_size = 100
+                continue
+            raise RuntimeError(f'MyAnimeList ranking offset {tail_offset}, limit {tail_size}: {error}') from None
+        if len(tail) == tail_size:
+            return page_size, tail_offset, tail
+        if page_size > 100:
+            page_size = 100
+        else:
+            raise RuntimeError(f'MyAnimeList ranking offset {tail_offset} returned {len(tail)} of {tail_size} rows.')
+
+
+def ranked_mal(api, tail_page):
+    page_size, tail_offset, tail = tail_page
     mal = {}
-    offset = 0
-    while offset < POOL_SIZE:
-        query = urlencode({'ranking_type': 'all', 'limit': min(100, POOL_SIZE - offset),
-                           'offset': offset, 'fields': MAL_FIELDS})
-        page = api.get(f'{MAL}/anime/ranking?{query}')['data']
-        if not page:
-            break
+    for offset in range(0, POOL_SIZE, page_size):
+        size = min(page_size, POOL_SIZE - offset)
+        try:
+            page = tail if offset == tail_offset else mal_ranking_page(api, offset, size)
+        except ApiStatusError as error:
+            raise RuntimeError(f'MyAnimeList ranking offset {offset}, limit {size}: {error}') from None
+        if len(page) != size:
+            raise RuntimeError(f'MyAnimeList ranking offset {offset} returned {len(page)} of {size} rows.')
         for result in page:
             if 0 < result['ranking']['rank'] <= POOL_SIZE:
                 row = result['node']
                 mal[row['id']] = row
-        offset += len(page)
-        if offset % 1000 == 0 or offset >= POOL_SIZE:
-            print(f'MyAnimeList: checked {offset} ranked positions.', flush=True)
+        if (offset + size) % 1000 == 0 or offset + size == POOL_SIZE:
+            print(f'MyAnimeList: checked {offset + size} ranked positions.', flush=True)
     if len(mal) != POOL_SIZE:
         raise RuntimeError(f'MyAnimeList returned {len(mal)} unique candidates, expected {POOL_SIZE}.')
     return mal
@@ -195,11 +235,13 @@ def matches_scope(data):
 
 def update(client_id):
     api = Api(client_id)
+    tail_page = mal_ranking_tail(api)
+    print(f'MyAnimeList: last ranking page available from offset {tail_page[1]} ({len(tail_page[2])} entries).', flush=True)
     # One worker per rating site keeps each site's requests paced while overlapping network waits.
     with ThreadPoolExecutor(max_workers=2) as pool:
         print('Collecting ranked candidates by source.', flush=True)
         bangumi_fetch = pool.submit(ranked_bangumi, api)
-        mal_fetch = pool.submit(ranked_mal, api)
+        mal_fetch = pool.submit(ranked_mal, api, tail_page)
         mapping = unique_pairs(api.get(MAPPING))
         bangumi, mal = bangumi_fetch.result(), mal_fetch.result()
         bangumi_candidates, mal_candidates = len(bangumi), len(mal)
