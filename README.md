@@ -1,0 +1,17 @@
+# 双站动画榜
+
+默认对 Bangumi 和 MyAnimeList 的站内评分等权取平均。网页可调整两站权重、搜索中日英文片名、筛选年份，或按播出时间排序。个人权重只保存在自己的浏览器中。
+
+候选取两站各自前 300 名的并集。用 [BangumiExtLinker](https://github.com/Rhilip/BangumiExtLinker) 的 ID 关联条目，排除非一对一映射、集数明显不符和没有双站评分的作品。榜单页面保留两站原分、评分人数和条目链接。
+
+## 接入 MyAnimeList
+
+1. 登录 MyAnimeList，在 [API 配置页](https://myanimelist.net/apiconfig) 选择 **Create ID**。应用名可填 `双站动画榜`，用途填写个人动画评分排行榜。若表单要求填写主页或回调 URL，可填本项目的 Pages URL `https://genlier.github.io/anime-scoreboard/`。本项目只请求公开评分，不使用用户登录回调。
+2. 在 GitHub 仓库进入 [Settings → Secrets and variables → Actions](https://github.com/genlier/anime-scoreboard/settings/secrets/actions)，创建同名为 `MAL_CLIENT_ID` 的 **Repository secret**，将 MyAnimeList 显示的 Client ID 填入值。流程无需 Client Secret。
+3. 打开 [更新动画榜并发布网页](https://github.com/genlier/anime-scoreboard/actions/workflows/publish.yml)，点击 **Run workflow** 执行首次更新。
+
+GitHub Actions 每天在北京时间 10:17 附近触发，也可手动运行。刷新成功后发布到 [GitHub Pages](https://genlier.github.io/anime-scoreboard/)。抓取失败时保留上次发布的数据。GitHub 的实际触发时间可能晚于计划时间。
+
+## 本地预览
+
+在项目目录执行 `python -m http.server 8765 --bind 127.0.0.1 --directory site`，再打开 `http://127.0.0.1:8765`。需要在本机刷新评分时，在当前终端设置 `MAL_CLIENT_ID` 后运行 `python update.py`。本机刷新会改写 `site/data.json`，提交代码前检查是否有意包含该快照。

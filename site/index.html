@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="比较 Bangumi 和 MyAnimeList 的动画评分，按个人权重、片名和播出年份查找。">
+  <title>双站动画榜</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="ranking.js" type="module"></script>
+</head>
+<body>
+  <header class="hero">
+    <div class="frame hero-inner">
+      <div>
+        <p class="sources">Bangumi <span>×</span> MyAnimeList</p>
+        <h1>双站动画榜</h1>
+      </div>
+      <div class="stamp">
+        <span class="label">数据更新</span>
+        <time id="updated">正在加载</time>
+        <small>北京时间 · 每日更新</small>
+      </div>
+    </div>
+  </header>
+  <main class="frame">
+    <section class="controls" aria-label="排名设置">
+      <div class="weight">
+        <div class="control-heading">
+          <label for="weight">评分权重</label>
+          <button id="reset" type="button">均分</button>
+        </div>
+        <div class="weight-ends">
+          <span>Bangumi <strong id="bangumi-weight">50%</strong></span>
+          <span>MyAnimeList <strong id="mal-weight">50%</strong></span>
+        </div>
+        <input id="weight" type="range" min="0" max="100" value="50" step="1" aria-describedby="bangumi-weight mal-weight">
+      </div>
+      <div class="filters">
+        <div class="search-field">
+          <label for="query">片名搜索</label>
+          <input id="query" type="search" placeholder="输入中文、日文或英文片名" autocomplete="off">
+        </div>
+        <div><label for="year">播出年份</label><select id="year"><option value="">全部年份</option></select></div>
+        <div><label for="order">排序</label><select id="order">
+          <option value="score">综合评分从高到低</option>
+          <option value="newest">播出时间从新到旧</option>
+          <option value="oldest">播出时间从旧到新</option>
+        </select></div>
+      </div>
+    </section>
+    <div class="section-heading">
+      <h2>动画排行</h2>
+      <p id="count" aria-live="polite">正在加载榜单</p>
+    </div>
+    <div class="table-wrap" id="table-wrap" hidden>
+      <table>
+        <thead><tr><th scope="col" class="rank">名次</th><th scope="col">动画 / 播出</th><th scope="col">Bangumi</th><th scope="col">MyAnimeList</th><th scope="col">综合评分</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p id="message" class="message" role="status" hidden></p>
+    <div id="pagination" class="pagination" hidden>
+      <button id="prev" type="button">上一页</button><span id="page"></span><button id="next" type="button">下一页</button>
+    </div>
+  </main>
+  <footer class="frame">
+    <p>候选来自两站各自前 300 名的并集。按条目 ID 匹配，只有两站评分齐全的作品进入榜单。</p>
+    <p><a href="https://bgm.tv/">Bangumi</a><span> · </span><a href="https://myanimelist.net/">MyAnimeList</a><span> · </span><a href="https://github.com/Rhilip/BangumiExtLinker">条目映射来源</a></p>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,164 @@
+"""Build the public dataset from the two official rating APIs."""
+from collections import Counter
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+from urllib.parse import urlencode, urlsplit
+
+
+ROOT = Path(__file__).resolve().parent
+BANGUMI = 'https://api.bgm.tv/v0'
+MAL = 'https://api.myanimelist.net/v2'
+MAPPING = 'https://rhilip.github.io/BangumiExtLinker/data/anime_map.json'
+POOL_SIZE = 300
+MAL_FIELDS = 'mean,num_scoring_users,alternative_titles,start_date,media_type,num_episodes,status'
+
+
+class Api:
+    def __init__(self, client_id):
+        self.client_id = client_id
+        self.last_request = {}
+
+    def get(self, url, *, payload=None, missing_ok=False):
+        host = urlsplit(url).hostname
+        options = ['header = "Accept: application/json"',
+                   'user-agent = "genlier/anime-scoreboard (https://github.com/genlier/anime-scoreboard)"']
+        if host == 'api.myanimelist.net':
+            options.append('header = ' + json.dumps('X-MAL-CLIENT-ID: ' + self.client_id))
+        if payload is not None:
+            options.extend(['header = "Content-Type: application/json"',
+                            'data-binary = ' + json.dumps(json.dumps(payload))])
+        time.sleep(max(0, self.last_request.get(host, 0) + 0.55 - time.monotonic()))
+        self.last_request[host] = time.monotonic()
+        # The client ID goes over stdin, so it stays out of process listings and command logs.
+        curl = 'curl.exe' if os.name == 'nt' else 'curl'
+        try:
+            response = subprocess.run(
+                [curl, '-q', '--noproxy', '*', '--proto', '=https', '--silent', '--show-error', '--fail',
+                 '--connect-timeout', '8', '--max-time', '20', '--retry', '2', '--retry-max-time', '45',
+                 '--config', '-', '--write-out', '\n%{http_code}', '--url', url],
+                input=('\n'.join(options) + '\n').encode(), capture_output=True, timeout=70,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f'Could not complete a direct curl request to {host}: {error.__class__.__name__}') from None
+        body, _, status = response.stdout.rpartition(b'\n')
+        if status == b'404' and missing_ok:
+            return None
+        if status in (b'401', b'403') and host == 'api.myanimelist.net':
+            raise RuntimeError(f'MyAnimeList HTTP {status.decode()}. Check the API application and MAL_CLIENT_ID.')
+        if response.returncode and status in (b'', b'000', b'200'):
+            raise RuntimeError(f'Direct curl request to {host} failed (curl code {response.returncode}).')
+        if status != b'200':
+            raise RuntimeError(f'{host} did not return HTTP 200 (status {status.decode(errors="replace")}).')
+        return json.loads(body)
+
+
+def ranked_entries(api):
+    bangumi, mal = {}, {}
+    for offset in range(0, POOL_SIZE, 100):
+        query = urlencode({'limit': 100, 'offset': offset})
+        payload = {'keyword': '', 'sort': 'rank', 'filter': {'type': [2], 'rank': ['>0', f'<={POOL_SIZE}']}}
+        for row in api.get(f'{BANGUMI}/search/subjects?{query}', payload=payload)['data']:
+            bangumi[row['id']] = row
+        query = urlencode({'ranking_type': 'all', 'limit': 100, 'offset': offset, 'fields': MAL_FIELDS})
+        for result in api.get(f'{MAL}/anime/ranking?{query}')['data']:
+            row = result['node']
+            mal[row['id']] = row
+    if not bangumi or not mal:
+        raise RuntimeError('A source returned an empty candidate list; keeping the last published data.')
+    return bangumi, mal
+
+
+def unique_pairs(rows):
+    pairs = set()
+    for row in rows:
+        left, right = str(row.get('bgm_id', '')), str(row.get('mal_id', ''))
+        if left.isascii() and left.isdecimal() and right.isascii() and right.isdecimal():
+            pairs.add((int(left), int(right)))
+    left_count = Counter(left for left, _ in pairs)
+    right_count = Counter(right for _, right in pairs)
+    return sorted((left, right) for left, right in pairs if left_count[left] == right_count[right] == 1)
+
+
+def date_year(value):
+    prefix = (value or '')[:4]
+    return int(prefix) if prefix.isdecimal() else None
+
+
+def score_value(value):
+    if not isinstance(value, (int, float)) or not 0 < value <= 10:
+        return None
+    return int(Decimal(str(value)) * 100)
+
+
+def combine(left, right):
+    if not left or not right:
+        return None
+    rating = left.get('rating') or {}
+    bgm_score, mal_score = score_value(rating.get('score')), score_value(right.get('mean'))
+    if bgm_score is None or mal_score is None or not rating.get('total') or not right.get('num_scoring_users'):
+        return None
+    bgm_date, mal_date = left.get('date'), right.get('start_date')
+    bgm_year, mal_year = date_year(bgm_date), date_year(mal_date)
+    if bgm_year and mal_year and abs(bgm_year - mal_year) > 1:
+        return None
+    bgm_episodes, mal_episodes = left.get('eps'), right.get('num_episodes')
+    if right.get('status') == 'finished_airing' and bgm_episodes and mal_episodes and bgm_episodes != mal_episodes:
+        return None
+    alternative = right.get('alternative_titles') or {}
+    title = left.get('name_cn') or left.get('name') or right['title']
+    aliases = sorted({text for text in [left.get('name'), right.get('title'), alternative.get('en'),
+                                      alternative.get('ja'), *(alternative.get('synonyms') or [])] if text and text != title})
+    return {'bangumi_id': left['id'], 'mal_id': right['id'], 'title': title, 'aliases': aliases,
+            'date': bgm_date or mal_date or '', 'format': right.get('media_type') or 'unknown',
+            'bangumi_score': bgm_score, 'mal_score': mal_score,
+            'bangumi_votes': rating['total'], 'mal_votes': right['num_scoring_users']}
+
+
+def update(client_id):
+    api = Api(client_id)
+    bangumi, mal = ranked_entries(api)
+    pairs = [(left, right) for left, right in unique_pairs(api.get(MAPPING)) if left in bangumi or right in mal]
+    print(f'Candidates from verified ranking endpoints: Bangumi {len(bangumi)}, MAL {len(mal)}. Mapped pairs: {len(pairs)}.', flush=True)
+    entries = []
+    for index, (left, right) in enumerate(pairs, start=1):
+        bgm_entry = bangumi.get(left)
+        mal_entry = mal.get(right)
+        if bgm_entry is None:
+            bgm_entry = api.get(f'{BANGUMI}/subjects/{left}', missing_ok=True)
+        if mal_entry is None:
+            query = urlencode({'fields': MAL_FIELDS})
+            mal_entry = api.get(f'{MAL}/anime/{right}?{query}', missing_ok=True)
+        entry = combine(bgm_entry, mal_entry)
+        if entry is not None:
+            entries.append(entry)
+        if index % 50 == 0:
+            print(f'Processed {index}/{len(pairs)} mapped pairs.', flush=True)
+    if not entries:
+        raise RuntimeError('No matched titles had valid scores on both sites; keeping the last published data.')
+    entries.sort(key=lambda row: (-(row['bangumi_score'] + row['mal_score']), row['bangumi_id']))
+    data = {'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'candidate_limit': POOL_SIZE, 'bangumi_candidates': len(bangumi), 'mal_candidates': len(mal),
+            'mapped_candidates': len(pairs), 'entries': entries}
+    destination = ROOT / 'site' / 'data.json'
+    temporary = destination.with_suffix('.tmp')
+    temporary.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
+    temporary.replace(destination)
+    print(f'Published dataset: {len(entries)} titles.', flush=True)
+
+
+if __name__ == '__main__':
+    client_id = os.environ.get('MAL_CLIENT_ID', '').strip()
+    if not client_id:
+        raise SystemExit('Set MAL_CLIENT_ID before refreshing the dataset.')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', client_id):
+        raise SystemExit('MAL_CLIENT_ID does not look like an API client ID.')
+    try:
+        update(client_id)
+    except (RuntimeError, KeyError, ValueError, TypeError) as error:
+        raise SystemExit(f'Update failed: {error}') from None
