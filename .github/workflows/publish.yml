@@ -26,14 +26,24 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: 获取两站评分
         env:
           MAL_CLIENT_ID: ${{ secrets.MAL_CLIENT_ID }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          if [[ -n "$MAL_CLIENT_ID" ]]; then
+          snapshot=$(mktemp)
+          if [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE_SHA" ]] \
+            && git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- update.py site/data.json \
+            && curl -q --noproxy '*' -fsS --max-time 15 "https://genlier.github.io/anime-scoreboard/data.json?rev=$GITHUB_SHA" -o "$snapshot" \
+            && python -c 'import json, sys; from update import POOL_SIZE; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if d.get("generated_at") and d.get("candidate_limit") == POOL_SIZE and d.get("bangumi_candidates") == d.get("mal_candidates") == POOL_SIZE and d.get("entries") else 1)' "$snapshot"; then
+            cp "$snapshot" site/data.json
+            echo 'Score collector unchanged; retaining the last complete snapshot.'
+          elif [[ -n "$MAL_CLIENT_ID" ]]; then
             python update.py
           elif [[ "$GITHUB_RUN_NUMBER" == 1 && "$GITHUB_EVENT_NAME" == push ]]; then
             echo '::warning::MAL_CLIENT_ID is missing. Publishing the initial waiting page.'

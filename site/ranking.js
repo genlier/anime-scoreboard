@@ -14,13 +14,31 @@ function normalize(value) {
   return value.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
-export function selectEntries(entries, {query, year, order, weight, mode}) {
+function matchesDateRange(date, startDate, endDate) {
+  if (!startDate && !endDate) return true;
+  if (!date) return false;
+  let earliest = date;
+  let latest = date;
+  if (date.length === 4) {
+    earliest = `${date}-01-01`;
+    latest = `${date}-12-31`;
+  } else if (date.length === 7) {
+    const [year, month] = date.split('-').map(Number);
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    earliest = `${date}-01`;
+    latest = `${date}-${lastDay}`;
+  }
+  return (!startDate || earliest >= startDate) && (!endDate || latest <= endDate);
+}
+
+export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate}) {
   const byScore = (a, b) => b.score - a.score || a.entry.bangumi_id - b.entry.bangumi_id;
   const terms = normalize(query).split(' ').filter(Boolean);
   const ranked = entries.map(entry => ({entry, score: weightedScore(entry, weight, mode)})).sort(byScore);
   ranked.forEach((item, index) => { item.rank = index + 1; });
   const matching = ranked.filter(({entry}) => {
     if (year && !entry.date.startsWith(year)) return false;
+    if (!matchesDateRange(entry.date, startDate, endDate)) return false;
     const titles = normalize([entry.title, ...entry.aliases].join(' '));
     return terms.every(term => titles.includes(term));
   });
@@ -79,6 +97,8 @@ async function init() {
   const query = element('query');
   const year = element('year');
   const order = element('order');
+  const startDate = element('start-date');
+  const endDate = element('end-date');
   const weight = element('weight');
   const mode = element('weight-mode');
   const message = element('message');
@@ -101,15 +121,19 @@ async function init() {
     weight.setAttribute('aria-valuetext', `Bangumi ${ratio}%，MyAnimeList ${100 - ratio}%`);
     element('custom-weight').hidden = mode.value === 'votes';
     element('vote-description').hidden = mode.value !== 'votes';
-    const filtered = selectEntries(entries, {
-      query: query.value, year: year.value, order: order.value, weight: ratio, mode: mode.value
+    const invalidRange = Boolean(startDate.value && endDate.value && startDate.value > endDate.value);
+    endDate.setAttribute('aria-invalid', String(invalidRange));
+    const filtered = invalidRange ? [] : selectEntries(entries, {
+      query: query.value, year: year.value, order: order.value, weight: ratio, mode: mode.value,
+      startDate: startDate.value, endDate: endDate.value
     });
     const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
     page = Math.min(Math.max(0, page), pages - 1);
     count.textContent = entries.length ? `显示 ${filtered.length} / ${entries.length} 部` : '暂无榜单';
     table.hidden = filtered.length === 0;
     message.hidden = filtered.length > 0;
-    message.textContent = entries.length ? '没有符合当前筛选条件的动画。' : state;
+    message.textContent = invalidRange ? '结束日期不能早于起始日期。' :
+      (entries.length ? '没有符合当前筛选条件的动画。' : state);
     rows.replaceChildren(...filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(row));
     pagination.hidden = pages < 2;
     element('page').textContent = `${page + 1} / ${pages}`;
@@ -129,6 +153,8 @@ async function init() {
 
   query.addEventListener('input', rerenderFirstPage);
   year.addEventListener('change', rerenderFirstPage);
+  startDate.addEventListener('input', rerenderFirstPage);
+  endDate.addEventListener('input', rerenderFirstPage);
   order.addEventListener('change', rerenderFirstPage);
   mode.addEventListener('change', () => { savePreference('weight-mode', mode.value); rerenderFirstPage(); });
   weight.addEventListener('input', changeWeight);
