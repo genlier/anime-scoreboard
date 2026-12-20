@@ -29,8 +29,9 @@ class ApiStatusError(RuntimeError):
 
 
 class Api:
-    def __init__(self, client_id):
+    def __init__(self, client_id, bangumi_token=''):
         self.client_id = client_id
+        self.bangumi_token = bangumi_token
         self.last_request = {}
 
     def get(self, url, *, payload=None, missing_ok=False, redirect_budget=2):
@@ -39,6 +40,8 @@ class Api:
                    'user-agent = "genlier/anime-scoreboard (https://github.com/genlier/anime-scoreboard)"']
         if host == 'api.myanimelist.net':
             options.append('header = ' + json.dumps('X-MAL-CLIENT-ID: ' + self.client_id))
+        if host == 'api.bgm.tv' and self.bangumi_token:
+            options.append('header = ' + json.dumps('Authorization: Bearer ' + self.bangumi_token))
         if payload is not None:
             options.extend(['header = "Content-Type: application/json"',
                             'data-binary = ' + json.dumps(json.dumps(payload))])
@@ -76,6 +79,8 @@ class Api:
                                         f'query match: {parse_qs(original.query) == parse_qs(target.query)}.')
         if status in (b'401', b'403') and host == 'api.myanimelist.net':
             raise RuntimeError(f'MyAnimeList HTTP {status.decode()}. Check the API application and MAL_CLIENT_ID.')
+        if status in (b'401', b'403') and host == 'api.bgm.tv':
+            raise RuntimeError(f'Bangumi HTTP {status.decode()}. Check BANGUMI_ACCESS_TOKEN and the account permissions.')
         if response.returncode and status in (b'', b'000', b'200'):
             raise RuntimeError(f'Direct curl request to {host} failed (curl code {response.returncode}).')
         if status != b'200':
@@ -83,9 +88,17 @@ class Api:
         return json.loads(body)
 
 
+def verify_bangumi_access(api):
+    payload = {'keyword': '', 'sort': 'rank', 'filter': {'type': [2], 'rank': ['>0', f'<={POOL_SIZE}'], 'nsfw': True}}
+    page = api.get(f'{BANGUMI}/search/subjects?limit=1', payload=payload)['data']
+    if not any(row.get('nsfw') is True for row in page):
+        raise RuntimeError('Bangumi did not return an R18 result in the permission check. Check the account and token.')
+
+
 def ranked_bangumi_window(api, first, last):
     entries = {}
-    payload = {'keyword': '', 'sort': 'rank', 'filter': {'type': [2], 'rank': [f'>{first - 1}', f'<={last}']}}
+    payload = {'keyword': '', 'sort': 'rank',
+               'filter': {'type': [2], 'rank': [f'>{first - 1}', f'<={last}'], 'nsfw': None}}
     offset = 0
     expected = None
     while expected is None or offset < expected:
@@ -229,12 +242,15 @@ def fetch_missing(api, entries, ids, url_pattern, source):
 
 def matches_scope(data):
     return bool(data.get('generated_at') and data.get('candidate_limit') == POOL_SIZE
+                and data.get('includes_nsfw') is True
                 and 0 < data.get('bangumi_candidates', 0) <= POOL_SIZE
                 and data.get('mal_candidates') == POOL_SIZE and data.get('entries'))
 
 
-def update(client_id):
-    api = Api(client_id)
+def update(client_id, bangumi_token):
+    api = Api(client_id, bangumi_token)
+    verify_bangumi_access(api)
+    print('Bangumi: account can query R18 entries. Collecting both rating categories.', flush=True)
     tail_page = mal_ranking_tail(api)
     print(f'MyAnimeList: last ranking page available from offset {tail_page[1]} ({len(tail_page[2])} entries).', flush=True)
     # One worker per rating site keeps each site's requests paced while overlapping network waits.
@@ -267,7 +283,7 @@ def update(client_id):
     entries.sort(key=lambda row: (-(row['bangumi_score'] + row['mal_score']), row['bangumi_id']))
     data = {'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
             'candidate_limit': POOL_SIZE, 'bangumi_candidates': bangumi_candidates, 'mal_candidates': mal_candidates,
-            'mapped_candidates': len(pairs), 'entries': entries}
+            'mapped_candidates': len(pairs), 'includes_nsfw': True, 'entries': entries}
     destination = ROOT / 'site' / 'data.json'
     temporary = destination.with_suffix('.tmp')
     temporary.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
@@ -281,7 +297,10 @@ if __name__ == '__main__':
         raise SystemExit('Set MAL_CLIENT_ID before refreshing the dataset.')
     if not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', client_id):
         raise SystemExit('MAL_CLIENT_ID does not look like an API client ID.')
+    bangumi_token = os.environ.get('BANGUMI_ACCESS_TOKEN', '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9._~+/-]+={0,2}', bangumi_token):
+        raise SystemExit('Set BANGUMI_ACCESS_TOKEN to the token value without the Bearer prefix.')
     try:
-        update(client_id)
+        update(client_id, bangumi_token)
     except (RuntimeError, KeyError, ValueError, TypeError) as error:
         raise SystemExit(f'Update failed: {error}') from None

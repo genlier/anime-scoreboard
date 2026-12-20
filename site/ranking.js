@@ -173,7 +173,8 @@ async function init() {
     for (const value of years) year.append(new Option(value, value));
     if (data.generated_at) {
       const coverage = element('candidate-coverage');
-      coverage.textContent = `接口返回的候选：Bangumi ${countFormat.format(data.bangumi_candidates)} 部，MyAnimeList ${countFormat.format(data.mal_candidates)} 部。`;
+      const scope = data.includes_nsfw ? '（含 R18）' : '';
+      coverage.textContent = `接口返回的候选：Bangumi ${countFormat.format(data.bangumi_candidates)} 部${scope}，MyAnimeList ${countFormat.format(data.mal_candidates)} 部。`;
       coverage.hidden = false;
       updated.dateTime = data.generated_at;
       updated.textContent = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short'}).format(new Date(data.generated_at));

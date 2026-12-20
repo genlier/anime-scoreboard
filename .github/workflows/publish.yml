@@ -32,8 +32,10 @@ jobs:
         with:
           python-version: '3.12'
       - name: 获取两站评分
+        id: scores
         env:
           MAL_CLIENT_ID: ${{ secrets.MAL_CLIENT_ID }}
+          BANGUMI_ACCESS_TOKEN: ${{ secrets.BANGUMI_ACCESS_TOKEN }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
           snapshot=$(mktemp)
@@ -43,19 +45,24 @@ jobs:
             && python -c 'import json, sys; from update import matches_scope; sys.exit(not matches_scope(json.load(open(sys.argv[1], encoding="utf-8"))))' "$snapshot"; then
             cp "$snapshot" site/data.json
             echo 'Score collector unchanged; retaining the last complete snapshot.'
-          elif [[ -n "$MAL_CLIENT_ID" ]]; then
-            python update.py
-          elif [[ "$GITHUB_RUN_NUMBER" == 1 && "$GITHUB_EVENT_NAME" == push ]]; then
-            echo '::warning::MAL_CLIENT_ID is missing. Publishing the initial waiting page.'
-          else
-            echo '::error::Add the MAL_CLIENT_ID repository secret to refresh scores.'
+          elif [[ -z "$BANGUMI_ACCESS_TOKEN" && "$GITHUB_EVENT_NAME" == push ]]; then
+            echo '::notice::Waiting for repository secret BANGUMI_ACCESS_TOKEN before publishing a new ranking.'
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+          elif [[ -z "$MAL_CLIENT_ID" || -z "$BANGUMI_ACCESS_TOKEN" ]]; then
+            echo '::error::Set MAL_CLIENT_ID and BANGUMI_ACCESS_TOKEN in the repository Actions secrets.'
             exit 1
+          else
+            python update.py
           fi
       - name: 构建发布页面
+        if: steps.scores.outputs.publish != 'false'
         run: python build_site.py
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        if: steps.scores.outputs.publish != 'false'
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: steps.scores.outputs.publish != 'false'
         with:
           path: dist
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: deployment
+        if: steps.scores.outputs.publish != 'false'
