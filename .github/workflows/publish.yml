@@ -20,7 +20,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 120
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -40,7 +40,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE_SHA" ]] \
             && git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- update.py site/data.json \
             && curl -q --noproxy '*' -fsS --max-time 15 "https://genlier.github.io/anime-scoreboard/data.json?rev=$GITHUB_SHA" -o "$snapshot" \
-            && python -c 'import json, sys; from update import POOL_SIZE; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if d.get("generated_at") and d.get("candidate_limit") == POOL_SIZE and d.get("bangumi_candidates") == d.get("mal_candidates") == POOL_SIZE and d.get("entries") else 1)' "$snapshot"; then
+            && python -c 'import json, sys; from update import matches_scope; sys.exit(not matches_scope(json.load(open(sys.argv[1], encoding="utf-8"))))' "$snapshot"; then
             cp "$snapshot" site/data.json
             echo 'Score collector unchanged; retaining the last complete snapshot.'
           elif [[ -n "$MAL_CLIENT_ID" ]]; then

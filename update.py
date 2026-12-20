@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parent
 BANGUMI = 'https://api.bgm.tv/v0'
 MAL = 'https://api.myanimelist.net/v2'
 MAPPING = 'https://rhilip.github.io/BangumiExtLinker/data/anime_map.json'
-POOL_SIZE = 1000
+POOL_SIZE = 10_000
+BANGUMI_RANK_WINDOW = 250
+DETAIL_BATCH_SIZE = 200
 MAL_FIELDS = 'mean,num_scoring_users,alternative_titles,start_date,media_type,num_episodes,status'
 
 
@@ -68,22 +70,39 @@ class Api:
         return json.loads(body)
 
 
-def ranked_bangumi(api):
+def ranked_bangumi_window(api, first, last):
     entries = {}
-    payload = {'keyword': '', 'sort': 'rank', 'filter': {'type': [2], 'rank': ['>0', f'<={POOL_SIZE}']}}
+    payload = {'keyword': '', 'sort': 'rank', 'filter': {'type': [2], 'rank': [f'>{first - 1}', f'<={last}']}}
     offset = 0
-    expected = POOL_SIZE
-    while offset < expected:
-        query = urlencode({'limit': min(20, expected - offset), 'offset': offset})
+    expected = None
+    while expected is None or offset < expected:
+        size = 20 if expected is None else min(20, expected - offset)
+        query = urlencode({'limit': size, 'offset': offset})
         response = api.get(f'{BANGUMI}/search/subjects?{query}', payload=payload)
         page = response['data']
-        expected = min(expected, response['total'])
+        expected = response['total']
         if not page:
             break
-        entries.update((row['id'], row) for row in page)
+        for row in page:
+            rank = row['rating']['rank']
+            if not first <= rank <= last:
+                raise RuntimeError(f'Bangumi returned out-of-range rank {rank} for {first}–{last}.')
+            entries[row['id']] = row
         offset += len(page)
     if len(entries) != expected:
-        raise RuntimeError(f'Bangumi returned {len(entries)} unique candidates, expected {expected}.')
+        raise RuntimeError(f'Bangumi ranks {first}–{last} returned {len(entries)} unique candidates, expected {expected}.')
+    return entries
+
+
+def ranked_bangumi(api):
+    entries = {}
+    for first in range(1, POOL_SIZE + 1, BANGUMI_RANK_WINDOW):
+        last = min(first + BANGUMI_RANK_WINDOW - 1, POOL_SIZE)
+        entries.update(ranked_bangumi_window(api, first, last))
+        if last % 1000 == 0 or last == POOL_SIZE:
+            print(f'Bangumi: checked ranks 1–{last}, {len(entries)} public candidates.', flush=True)
+    if not entries:
+        raise RuntimeError('Bangumi returned no ranked public candidates.')
     return entries
 
 
@@ -96,8 +115,13 @@ def ranked_mal(api):
         page = api.get(f'{MAL}/anime/ranking?{query}')['data']
         if not page:
             break
-        mal.update((result['node']['id'], result['node']) for result in page)
+        for result in page:
+            if 0 < result['ranking']['rank'] <= POOL_SIZE:
+                row = result['node']
+                mal[row['id']] = row
         offset += len(page)
+        if offset % 1000 == 0 or offset >= POOL_SIZE:
+            print(f'MyAnimeList: checked {offset} ranked positions.', flush=True)
     if len(mal) != POOL_SIZE:
         raise RuntimeError(f'MyAnimeList returned {len(mal)} unique candidates, expected {POOL_SIZE}.')
     return mal
@@ -151,18 +175,29 @@ def combine(left, right):
 
 def fetch_missing(api, entries, ids, url_pattern, source):
     missing = [item_id for item_id in ids if item_id not in entries]
-    for index, item_id in enumerate(missing, start=1):
-        row = api.get(url_pattern.format(item_id=item_id), missing_ok=True)
-        if row and row.get('id') == item_id:
-            entries[item_id] = row
-        if index % 100 == 0:
-            print(f'{source}: checked {index}/{len(missing)} additional IDs.', flush=True)
+    for start in range(0, len(missing), DETAIL_BATCH_SIZE):
+        batch = missing[start:start + DETAIL_BATCH_SIZE]
+        for item_id in batch:
+            row = api.get(url_pattern.format(item_id=item_id), missing_ok=True)
+            if row and row.get('id') == item_id:
+                entries[item_id] = row
+        checked = start + len(batch)
+        print(f'{source}: checked {checked}/{len(missing)} additional IDs.', flush=True)
+        if checked < len(missing):
+            time.sleep(3)
+
+
+def matches_scope(data):
+    return bool(data.get('generated_at') and data.get('candidate_limit') == POOL_SIZE
+                and 0 < data.get('bangumi_candidates', 0) <= POOL_SIZE
+                and data.get('mal_candidates') == POOL_SIZE and data.get('entries'))
 
 
 def update(client_id):
     api = Api(client_id)
     # One worker per rating site keeps each site's requests paced while overlapping network waits.
     with ThreadPoolExecutor(max_workers=2) as pool:
+        print('Collecting ranked candidates by source.', flush=True)
         bangumi_fetch = pool.submit(ranked_bangumi, api)
         mal_fetch = pool.submit(ranked_mal, api)
         mapping = unique_pairs(api.get(MAPPING))
@@ -171,6 +206,7 @@ def update(client_id):
         pairs = [(left, right) for left, right in mapping if left in bangumi or right in mal]
         print(f'Candidates from verified ranking endpoints: Bangumi {bangumi_candidates}, MAL {mal_candidates}. '
               f'Mapped pairs: {len(pairs)}.', flush=True)
+        print('Fetching missing counterpart scores in batches.', flush=True)
         query = urlencode({'fields': MAL_FIELDS})
         left_fetch = pool.submit(fetch_missing, api, bangumi, [left for left, _ in pairs],
                                  f'{BANGUMI}/subjects/{{item_id}}', 'Bangumi')
