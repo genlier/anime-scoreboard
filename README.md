@@ -12,7 +12,7 @@
 2. 在 GitHub 仓库进入 [Settings → Secrets and variables → Actions](https://github.com/genlier/anime-scoreboard/settings/secrets/actions)，创建同名为 `MAL_CLIENT_ID` 的 **Repository secret**，将 MyAnimeList 显示的 Client ID 填入值。流程无需 Client Secret。
 3. 打开 [更新动画榜并发布网页](https://github.com/genlier/anime-scoreboard/actions/workflows/publish.yml)，点击 **Run workflow** 执行首次更新。
 
-GitHub Actions 每天在北京时间 10:17 附近触发，也可手动运行。刷新成功后发布到 [GitHub Pages](https://genlier.github.io/anime-scoreboard/)。抓取失败时保留上次发布的数据。GitHub 的实际触发时间可能晚于计划时间。
+GitHub Actions 每周一在北京时间 10:17 附近触发，也可手动运行。刷新成功后发布到 [GitHub Pages](https://genlier.github.io/anime-scoreboard/)。抓取失败时保留上次发布的数据。GitHub 的实际触发时间可能晚于计划时间。
 
 ## 本地预览
 
