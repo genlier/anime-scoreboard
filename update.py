@@ -88,17 +88,29 @@ class Api:
         return json.loads(body)
 
 
+def bangumi_rank_query(first, last, nsfw=None):
+    return {'keyword': '', 'sort': 'rank',
+            'filter': {'type': [2], 'rank': [f'>{first - 1}', f'<={last}'], 'nsfw': nsfw}}
+
+
 def verify_bangumi_access(api):
-    payload = {'keyword': '', 'sort': 'rank', 'filter': {'type': [2], 'rank': ['>0', f'<={POOL_SIZE}'], 'nsfw': True}}
-    page = api.get(f'{BANGUMI}/search/subjects?limit=1', payload=payload)['data']
-    if not any(row.get('nsfw') is True for row in page):
-        raise RuntimeError('Bangumi did not return an R18 result in the permission check. Check the account and token.')
+    endpoint = f'{BANGUMI}/search/subjects?limit=20'
+    for first, last in ((9751, 10000), (8001, 8250), (1, 250)):
+        inclusive = api.get(endpoint, payload=bangumi_rank_query(first, last))
+        if any(row.get('nsfw') is True for row in inclusive['data']):
+            return
+        ordinary = api.get(endpoint, payload=bangumi_rank_query(first, last, nsfw=False))
+        if inclusive['total'] > ordinary['total']:
+            entries = ranked_bangumi_window(api, first, last)
+            if any(row.get('nsfw') is True for row in entries.values()):
+                return
+    raise RuntimeError('Bangumi R18 visibility could not be verified. Check which account issued the token '
+                       'and whether it has been registered for at least 60 days.')
 
 
 def ranked_bangumi_window(api, first, last):
     entries = {}
-    payload = {'keyword': '', 'sort': 'rank',
-               'filter': {'type': [2], 'rank': [f'>{first - 1}', f'<={last}'], 'nsfw': None}}
+    payload = bangumi_rank_query(first, last)
     offset = 0
     expected = None
     while expected is None or offset < expected:
