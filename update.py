@@ -24,7 +24,7 @@ class Api:
         self.client_id = client_id
         self.last_request = {}
 
-    def get(self, url, *, payload=None, missing_ok=False):
+    def get(self, url, *, payload=None, missing_ok=False, redirect_budget=2):
         host = urlsplit(url).hostname
         options = ['header = "Accept: application/json"',
                    'user-agent = "genlier/anime-scoreboard (https://github.com/genlier/anime-scoreboard)"']
@@ -41,13 +41,22 @@ class Api:
             response = subprocess.run(
                 [curl, '-q', '--noproxy', '*', '--proto', '=https', '--silent', '--show-error', '--fail',
                  '--connect-timeout', '8', '--max-time', '20', '--retry', '2', '--retry-max-time', '45',
-                 '--config', '-', '--write-out', '\n%{http_code}', '--url', url],
+                 '--config', '-', '--write-out', '\n%{http_code}\n%{redirect_url}', '--url', url],
                 input=('\n'.join(options) + '\n').encode(), capture_output=True, timeout=70,
             )
         except (FileNotFoundError, subprocess.TimeoutExpired) as error:
             raise RuntimeError(f'Could not complete a direct curl request to {host}: {error.__class__.__name__}') from None
-        body, _, status = response.stdout.rpartition(b'\n')
+        rest, _, redirect = response.stdout.rpartition(b'\n')
+        body, _, status = rest.rpartition(b'\n')
         if status == b'404' and missing_ok:
+            return None
+        if status in (b'301', b'302', b'303', b'307', b'308') and missing_ok and payload is None:
+            target = urlsplit(redirect.decode(errors='replace'))
+            # Follow redirects only to the same API origin and resource type.
+            original = urlsplit(url)
+            if (redirect_budget and target.scheme == 'https' and target.netloc == original.netloc
+                    and re.fullmatch(r'/v(?:0/subjects|2/anime)/\d+/?', target.path)):
+                return self.get(target.geturl(), missing_ok=True, redirect_budget=redirect_budget - 1)
             return None
         if status in (b'401', b'403') and host == 'api.myanimelist.net':
             raise RuntimeError(f'MyAnimeList HTTP {status.decode()}. Check the API application and MAL_CLIENT_ID.')
@@ -156,7 +165,9 @@ def update(client_id):
         if mal_entry is None:
             query = urlencode({'fields': MAL_FIELDS})
             mal_entry = api.get(f'{MAL}/anime/{right}?{query}', missing_ok=True)
-        entry = combine(bgm_entry, mal_entry)
+        entry = combine(bgm_entry, mal_entry) if (
+            bgm_entry and bgm_entry.get('id') == left and mal_entry and mal_entry.get('id') == right
+        ) else None
         if entry is not None:
             entries.append(entry)
         if index % 50 == 0:
