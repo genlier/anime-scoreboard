@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: '17 2 * * 1'
   workflow_dispatch:
+    inputs:
+      refresh_data:
+        description: '重新抓取评分数据（取消勾选则仅更新页面布局，保留现有榜单数据）'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -39,8 +44,9 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
         run: |
           snapshot=$(mktemp)
-          if [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE_SHA" ]] \
+          if ( [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE_SHA" ]] \
             && git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- update.py site/data.json \
+            || [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${{ inputs.refresh_data }}" == "false" ]] ) \
             && curl -q --noproxy '*' -fsS --max-time 15 "https://genlier.github.io/anime-scoreboard/data.json?rev=$GITHUB_SHA" -o "$snapshot" \
             && python -c 'import json, sys; from update import matches_scope; sys.exit(not matches_scope(json.load(open(sys.argv[1], encoding="utf-8"))))' "$snapshot"; then
             cp "$snapshot" site/data.json

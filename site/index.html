@@ -58,6 +58,19 @@
           <div><label for="start-date">起始日期</label><input id="start-date" type="date"></div>
           <div><label for="end-date">结束日期</label><input id="end-date" type="date"></div>
         </div>
+        <div class="min-votes-field">
+          <div class="control-heading">
+            <label for="min-votes">最少评分人数（两站均需达到）</label>
+            <div class="vote-presets" role="group" aria-label="常用人数门槛">
+              <button type="button" data-min-votes="0">不限</button>
+              <button type="button" data-min-votes="50">50</button>
+              <button type="button" data-min-votes="200">200</button>
+              <button type="button" data-min-votes="1000">1,000</button>
+              <button type="button" data-min-votes="5000">5,000</button>
+            </div>
+          </div>
+          <input id="min-votes" type="number" min="0" step="10" inputmode="numeric" placeholder="输入最低单站评分人数（0 为不限）">
+        </div>
       </div>
     </section>
     <div class="section-heading">
@@ -72,7 +85,19 @@
     </div>
     <p id="message" class="message" role="status" hidden></p>
     <div id="pagination" class="pagination" hidden>
-      <button id="prev" type="button">上一页</button><span id="page"></span><button id="next" type="button">下一页</button>
+      <div class="page-nav">
+        <button id="first" type="button">首页</button>
+        <button id="prev" type="button">上一页</button>
+        <span id="page"></span>
+        <button id="next" type="button">下一页</button>
+        <button id="last" type="button">末页</button>
+      </div>
+      <form id="jump-form" class="page-jump">
+        <label for="jump-page">跳转至第</label>
+        <input id="jump-page" type="number" min="1" step="1" inputmode="numeric" aria-label="目标页码">
+        <span>页</span>
+        <button type="submit">跳转</button>
+      </form>
     </div>
   </main>
   <footer class="frame">

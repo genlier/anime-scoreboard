@@ -31,10 +31,14 @@ function matchesDateRange(date, startDate, endDate) {
   return (!startDate || earliest >= startDate) && (!endDate || latest <= endDate);
 }
 
-export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate}) {
+export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate, minVotes = 0}) {
   const byScore = (a, b) => b.score - a.score || a.entry.bangumi_id - b.entry.bangumi_id;
+  const threshold = Math.max(0, Number(minVotes) || 0);
   const terms = normalize(query).split(' ').filter(Boolean);
-  const ranked = entries.map(entry => ({entry, score: weightedScore(entry, weight, mode)})).sort(byScore);
+  const eligible = threshold > 0
+    ? entries.filter(entry => entry.bangumi_votes >= threshold && entry.mal_votes >= threshold)
+    : entries;
+  const ranked = eligible.map(entry => ({entry, score: weightedScore(entry, weight, mode)})).sort(byScore);
   ranked.forEach((item, index) => { item.rank = index + 1; });
   const matching = ranked.filter(({entry}) => {
     if (year && !entry.date.startsWith(year)) return false;
@@ -99,46 +103,78 @@ async function init() {
   const order = element('order');
   const startDate = element('start-date');
   const endDate = element('end-date');
+  const minVotes = element('min-votes');
+  const presetButtons = [...document.querySelectorAll('[data-min-votes]')];
   const weight = element('weight');
   const mode = element('weight-mode');
   const message = element('message');
   const pagination = element('pagination');
+  const jumpForm = element('jump-form');
+  const jumpPage = element('jump-page');
   const rows = element('rows');
   const updated = element('updated');
   const table = element('table-wrap');
   const count = element('count');
   let page = 0;
+  let totalPages = 1;
   let entries = [];
   let state = '正在加载榜单。';
   const storedWeight = readPreference('bangumi-weight');
   weight.value = /^\d{1,3}$/.test(storedWeight) && Number(storedWeight) <= 100 ? storedWeight : 50;
   mode.value = readPreference('weight-mode') === 'votes' ? 'votes' : 'custom';
+  const storedMinVotes = readPreference('min-votes');
+  minVotes.value = /^\d+$/.test(storedMinVotes) ? storedMinVotes : '0';
+
+  function currentMinVotes() {
+    const parsed = Number.parseInt(minVotes.value, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
 
   function render() {
     const ratio = Number(weight.value);
+    const threshold = currentMinVotes();
     element('bangumi-weight').textContent = `${ratio}%`;
     element('mal-weight').textContent = `${100 - ratio}%`;
     weight.setAttribute('aria-valuetext', `Bangumi ${ratio}%，MyAnimeList ${100 - ratio}%`);
     element('custom-weight').hidden = mode.value === 'votes';
     element('vote-description').hidden = mode.value !== 'votes';
+    for (const button of presetButtons) {
+      button.setAttribute('aria-pressed', String(Number(button.dataset.minVotes) === threshold));
+    }
     const invalidRange = Boolean(startDate.value && endDate.value && startDate.value > endDate.value);
     endDate.setAttribute('aria-invalid', String(invalidRange));
     const filtered = invalidRange ? [] : selectEntries(entries, {
       query: query.value, year: year.value, order: order.value, weight: ratio, mode: mode.value,
-      startDate: startDate.value, endDate: endDate.value
+      startDate: startDate.value, endDate: endDate.value, minVotes: threshold
     });
-    const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
-    page = Math.min(Math.max(0, page), pages - 1);
-    count.textContent = entries.length ? `显示 ${filtered.length} / ${entries.length} 部` : '暂无榜单';
+    totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    page = Math.min(Math.max(0, page), totalPages - 1);
+    const thresholdNote = threshold > 0 ? ` · 每站不少于 ${countFormat.format(threshold)} 人` : '';
+    count.textContent = entries.length ? `显示 ${countFormat.format(filtered.length)} / ${countFormat.format(entries.length)} 部${thresholdNote}` : '暂无榜单';
     table.hidden = filtered.length === 0;
     message.hidden = filtered.length > 0;
     message.textContent = invalidRange ? '结束日期不能早于起始日期。' :
       (entries.length ? '没有符合当前筛选条件的动画。' : state);
     rows.replaceChildren(...filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(row));
-    pagination.hidden = pages < 2;
-    element('page').textContent = `${page + 1} / ${pages}`;
+    pagination.hidden = totalPages < 2;
+    element('page').textContent = `${page + 1} / ${totalPages}`;
+    element('first').disabled = page === 0;
     element('prev').disabled = page === 0;
-    element('next').disabled = page === pages - 1;
+    element('next').disabled = page === totalPages - 1;
+    element('last').disabled = page === totalPages - 1;
+    jumpPage.max = String(totalPages);
+    jumpPage.placeholder = String(page + 1);
+  }
+
+  function goToPage(targetPage) {
+    const clamped = Math.min(Math.max(0, targetPage), totalPages - 1);
+    if (clamped === page) return;
+    page = clamped;
+    render();
+    const heading = document.querySelector('.section-heading');
+    if (heading && heading.getBoundingClientRect().top < 0) {
+      heading.scrollIntoView({behavior: 'smooth', block: 'start'});
+    }
   }
 
   function rerenderFirstPage() {
@@ -151,16 +187,37 @@ async function init() {
     rerenderFirstPage();
   }
 
+  function changeMinVotes() {
+    savePreference('min-votes', String(currentMinVotes()));
+    rerenderFirstPage();
+  }
+
   query.addEventListener('input', rerenderFirstPage);
   year.addEventListener('change', rerenderFirstPage);
   startDate.addEventListener('input', rerenderFirstPage);
   endDate.addEventListener('input', rerenderFirstPage);
+  minVotes.addEventListener('input', changeMinVotes);
+  for (const button of presetButtons) {
+    button.addEventListener('click', () => {
+      minVotes.value = button.dataset.minVotes;
+      changeMinVotes();
+    });
+  }
   order.addEventListener('change', rerenderFirstPage);
   mode.addEventListener('change', () => { savePreference('weight-mode', mode.value); rerenderFirstPage(); });
   weight.addEventListener('input', changeWeight);
   element('reset').addEventListener('click', () => { weight.value = 50; changeWeight(); });
-  element('prev').addEventListener('click', () => { page--; render(); });
-  element('next').addEventListener('click', () => { page++; render(); });
+  element('first').addEventListener('click', () => goToPage(0));
+  element('prev').addEventListener('click', () => goToPage(page - 1));
+  element('next').addEventListener('click', () => goToPage(page + 1));
+  element('last').addEventListener('click', () => goToPage(totalPages - 1));
+  jumpForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const target = Number.parseInt(jumpPage.value, 10);
+    if (!Number.isFinite(target)) return;
+    jumpPage.value = '';
+    goToPage(target - 1);
+  });
   render();
 
   try {
