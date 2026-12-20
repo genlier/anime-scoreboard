@@ -2,7 +2,11 @@ const PAGE_SIZE = 40;
 const countFormat = new Intl.NumberFormat('zh-CN');
 const displayFormats = {tv: 'TV', movie: '剧场版', ova: 'OVA', ona: 'ONA', special: '特别篇', tv_special: 'TV 特别篇', music: '音乐', unknown: ''};
 
-export function weightedScore(entry, weight) {
+export function weightedScore(entry, weight, mode = 'custom') {
+  if (mode === 'votes') {
+    const {bangumi_score: bgm, mal_score: mal, bangumi_votes: bgmVotes, mal_votes: malVotes} = entry;
+    return (bgm * bgmVotes + mal * malVotes) * 100 / (bgmVotes + malVotes);
+  }
   return entry.bangumi_score * weight + entry.mal_score * (100 - weight);
 }
 
@@ -10,10 +14,10 @@ function normalize(value) {
   return value.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
-export function selectEntries(entries, {query, year, order, weight}) {
+export function selectEntries(entries, {query, year, order, weight, mode}) {
   const byScore = (a, b) => b.score - a.score || a.entry.bangumi_id - b.entry.bangumi_id;
   const terms = normalize(query).split(' ').filter(Boolean);
-  const ranked = entries.map(entry => ({entry, score: weightedScore(entry, weight)})).sort(byScore);
+  const ranked = entries.map(entry => ({entry, score: weightedScore(entry, weight, mode)})).sort(byScore);
   ranked.forEach((item, index) => { item.rank = index + 1; });
   const matching = ranked.filter(({entry}) => {
     if (year && !entry.date.startsWith(year)) return false;
@@ -62,12 +66,12 @@ function row({entry, score, rank}) {
   return tr;
 }
 
-function savedWeight() {
-  try {
-    const value = localStorage.getItem('anime-scoreboard.bangumi-weight');
-    if (value !== null && /^\d{1,3}$/.test(value) && Number(value) <= 100) return Number(value);
-  } catch { /* Storage may be disabled. */ }
-  return 50;
+function readPreference(key) {
+  try { return localStorage.getItem(`anime-scoreboard.${key}`); } catch { return null; }
+}
+
+function savePreference(key, value) {
+  try { localStorage.setItem(`anime-scoreboard.${key}`, value); } catch { /* Storage may be disabled. */ }
 }
 
 async function init() {
@@ -76,6 +80,7 @@ async function init() {
   const year = element('year');
   const order = element('order');
   const weight = element('weight');
+  const mode = element('weight-mode');
   const message = element('message');
   const pagination = element('pagination');
   const rows = element('rows');
@@ -85,14 +90,20 @@ async function init() {
   let page = 0;
   let entries = [];
   let state = '正在加载榜单。';
-  weight.value = savedWeight();
+  const storedWeight = readPreference('bangumi-weight');
+  weight.value = /^\d{1,3}$/.test(storedWeight) && Number(storedWeight) <= 100 ? storedWeight : 50;
+  mode.value = readPreference('weight-mode') === 'votes' ? 'votes' : 'custom';
 
   function render() {
     const ratio = Number(weight.value);
     element('bangumi-weight').textContent = `${ratio}%`;
     element('mal-weight').textContent = `${100 - ratio}%`;
     weight.setAttribute('aria-valuetext', `Bangumi ${ratio}%，MyAnimeList ${100 - ratio}%`);
-    const filtered = selectEntries(entries, {query: query.value, year: year.value, order: order.value, weight: ratio});
+    element('custom-weight').hidden = mode.value === 'votes';
+    element('vote-description').hidden = mode.value !== 'votes';
+    const filtered = selectEntries(entries, {
+      query: query.value, year: year.value, order: order.value, weight: ratio, mode: mode.value
+    });
     const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
     page = Math.min(Math.max(0, page), pages - 1);
     count.textContent = entries.length ? `显示 ${filtered.length} / ${entries.length} 部` : '暂无榜单';
@@ -112,13 +123,14 @@ async function init() {
   }
 
   function changeWeight() {
-    try { localStorage.setItem('anime-scoreboard.bangumi-weight', weight.value); } catch { /* Storage may be disabled. */ }
+    savePreference('bangumi-weight', weight.value);
     rerenderFirstPage();
   }
 
   query.addEventListener('input', rerenderFirstPage);
   year.addEventListener('change', rerenderFirstPage);
   order.addEventListener('change', rerenderFirstPage);
+  mode.addEventListener('change', () => { savePreference('weight-mode', mode.value); rerenderFirstPage(); });
   weight.addEventListener('input', changeWeight);
   element('reset').addEventListener('click', () => { weight.value = 50; changeWeight(); });
   element('prev').addEventListener('click', () => { page--; render(); });
@@ -130,6 +142,7 @@ async function init() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     entries = data.entries;
+    element('candidate-limit').textContent = countFormat.format(data.candidate_limit);
     const years = [...new Set(entries.map(entry => entry.date.slice(0, 4)).filter(Boolean))].sort().reverse();
     for (const value of years) year.append(new Option(value, value));
     if (data.generated_at) {

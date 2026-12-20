@@ -30,6 +30,8 @@ h1 { font-family: Georgia, 'Songti SC', SimSun, serif; margin: 0; font-size: cla
 .stamp time { font-size: .94rem; margin-block: 4px; font-variant-numeric: tabular-nums; }
 .controls { display: grid; grid-template-columns: minmax(230px, .66fr) 1.5fr; gap: 24px; margin-top: 22px; background: var(--white); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
 .weight { padding-right: 18px; border-right: 1px solid var(--line); }
+#custom-weight { margin-top: 11px; }
+.vote-description { margin: 10px 0 0; color: var(--muted); font-size: .82rem; }
 .control-heading, .weight-ends { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
 .controls label { display: block; font-weight: 650; font-size: .85rem; }
 .control-heading button { background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 4px; padding: 1px 8px; font-size: .78rem; }

@@ -1,5 +1,6 @@
 """Build the public dataset from the two official rating APIs."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 BANGUMI = 'https://api.bgm.tv/v0'
 MAL = 'https://api.myanimelist.net/v2'
 MAPPING = 'https://rhilip.github.io/BangumiExtLinker/data/anime_map.json'
-POOL_SIZE = 300
+POOL_SIZE = 1000
 MAL_FIELDS = 'mean,num_scoring_users,alternative_titles,start_date,media_type,num_episodes,status'
 
 
@@ -86,8 +87,7 @@ def ranked_bangumi(api):
     return entries
 
 
-def ranked_entries(api):
-    bangumi = ranked_bangumi(api)
+def ranked_mal(api):
     mal = {}
     offset = 0
     while offset < POOL_SIZE:
@@ -100,9 +100,7 @@ def ranked_entries(api):
         offset += len(page)
     if len(mal) != POOL_SIZE:
         raise RuntimeError(f'MyAnimeList returned {len(mal)} unique candidates, expected {POOL_SIZE}.')
-    if not bangumi or not mal:
-        raise RuntimeError('A source returned an empty candidate list; keeping the last published data.')
-    return bangumi, mal
+    return mal
 
 
 def unique_pairs(rows):
@@ -151,32 +149,46 @@ def combine(left, right):
             'bangumi_votes': rating['total'], 'mal_votes': right['num_scoring_users']}
 
 
+def fetch_missing(api, entries, ids, url_pattern, source):
+    missing = [item_id for item_id in ids if item_id not in entries]
+    for index, item_id in enumerate(missing, start=1):
+        row = api.get(url_pattern.format(item_id=item_id), missing_ok=True)
+        if row and row.get('id') == item_id:
+            entries[item_id] = row
+        if index % 100 == 0:
+            print(f'{source}: checked {index}/{len(missing)} additional IDs.', flush=True)
+
+
 def update(client_id):
     api = Api(client_id)
-    bangumi, mal = ranked_entries(api)
-    pairs = [(left, right) for left, right in unique_pairs(api.get(MAPPING)) if left in bangumi or right in mal]
-    print(f'Candidates from verified ranking endpoints: Bangumi {len(bangumi)}, MAL {len(mal)}. Mapped pairs: {len(pairs)}.', flush=True)
+    # One worker per rating site keeps each site's requests paced while overlapping network waits.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        bangumi_fetch = pool.submit(ranked_bangumi, api)
+        mal_fetch = pool.submit(ranked_mal, api)
+        mapping = unique_pairs(api.get(MAPPING))
+        bangumi, mal = bangumi_fetch.result(), mal_fetch.result()
+        bangumi_candidates, mal_candidates = len(bangumi), len(mal)
+        pairs = [(left, right) for left, right in mapping if left in bangumi or right in mal]
+        print(f'Candidates from verified ranking endpoints: Bangumi {bangumi_candidates}, MAL {mal_candidates}. '
+              f'Mapped pairs: {len(pairs)}.', flush=True)
+        query = urlencode({'fields': MAL_FIELDS})
+        left_fetch = pool.submit(fetch_missing, api, bangumi, [left for left, _ in pairs],
+                                 f'{BANGUMI}/subjects/{{item_id}}', 'Bangumi')
+        right_fetch = pool.submit(fetch_missing, api, mal, [right for _, right in pairs],
+                                  f'{MAL}/anime/{{item_id}}?{query}', 'MyAnimeList')
+        left_fetch.result()
+        right_fetch.result()
+
     entries = []
-    for index, (left, right) in enumerate(pairs, start=1):
-        bgm_entry = bangumi.get(left)
-        mal_entry = mal.get(right)
-        if bgm_entry is None:
-            bgm_entry = api.get(f'{BANGUMI}/subjects/{left}', missing_ok=True)
-        if mal_entry is None:
-            query = urlencode({'fields': MAL_FIELDS})
-            mal_entry = api.get(f'{MAL}/anime/{right}?{query}', missing_ok=True)
-        entry = combine(bgm_entry, mal_entry) if (
-            bgm_entry and bgm_entry.get('id') == left and mal_entry and mal_entry.get('id') == right
-        ) else None
+    for left, right in pairs:
+        entry = combine(bangumi.get(left), mal.get(right))
         if entry is not None:
             entries.append(entry)
-        if index % 50 == 0:
-            print(f'Processed {index}/{len(pairs)} mapped pairs.', flush=True)
     if not entries:
         raise RuntimeError('No matched titles had valid scores on both sites; keeping the last published data.')
     entries.sort(key=lambda row: (-(row['bangumi_score'] + row['mal_score']), row['bangumi_id']))
     data = {'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
-            'candidate_limit': POOL_SIZE, 'bangumi_candidates': len(bangumi), 'mal_candidates': len(mal),
+            'candidate_limit': POOL_SIZE, 'bangumi_candidates': bangumi_candidates, 'mal_candidates': mal_candidates,
             'mapped_candidates': len(pairs), 'entries': entries}
     destination = ROOT / 'site' / 'data.json'
     temporary = destination.with_suffix('.tmp')

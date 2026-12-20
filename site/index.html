@@ -25,15 +25,23 @@
   <main class="frame">
     <section class="controls" aria-label="排名设置">
       <div class="weight">
-        <div class="control-heading">
-          <label for="weight">评分权重</label>
-          <button id="reset" type="button">均分</button>
+        <label for="weight-mode">加权方式</label>
+        <select id="weight-mode">
+          <option value="custom">自定义两站权重</option>
+          <option value="votes">按评分人数加权</option>
+        </select>
+        <div id="custom-weight">
+          <div class="control-heading">
+            <label for="weight">评分权重</label>
+            <button id="reset" type="button">均分</button>
+          </div>
+          <div class="weight-ends">
+            <span>Bangumi <strong id="bangumi-weight">50%</strong></span>
+            <span>MyAnimeList <strong id="mal-weight">50%</strong></span>
+          </div>
+          <input id="weight" type="range" min="0" max="100" value="50" step="1" aria-describedby="bangumi-weight mal-weight">
         </div>
-        <div class="weight-ends">
-          <span>Bangumi <strong id="bangumi-weight">50%</strong></span>
-          <span>MyAnimeList <strong id="mal-weight">50%</strong></span>
-        </div>
-        <input id="weight" type="range" min="0" max="100" value="50" step="1" aria-describedby="bangumi-weight mal-weight">
+        <p id="vote-description" class="vote-description" hidden>每部动画按两站的评分人数比例计算综合分。</p>
       </div>
       <div class="filters">
         <div class="search-field">
@@ -64,7 +72,7 @@
     </div>
   </main>
   <footer class="frame">
-    <p>候选来自两站各自前 300 名的并集。按条目 ID 匹配，只有两站评分齐全的作品进入榜单。</p>
+    <p>候选来自两站各自前 <span id="candidate-limit">1,000</span> 名的并集。按条目 ID 匹配，只有两站评分齐全的作品进入榜单。</p>
     <p><a href="https://bgm.tv/">Bangumi</a><span> · </span><a href="https://myanimelist.net/">MyAnimeList</a><span> · </span><a href="https://github.com/Rhilip/BangumiExtLinker">条目映射来源</a></p>
   </footer>
 </body>
