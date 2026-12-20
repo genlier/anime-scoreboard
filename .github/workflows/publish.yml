@@ -3,7 +3,7 @@ name: 更新动画榜并发布网页
 on:
   push:
     branches: [main]
-    paths: ['site/**', 'update.py', '.github/workflows/publish.yml']
+    paths: ['site/**', 'update.py', 'build_site.py', '.github/workflows/publish.yml']
   schedule:
     - cron: '17 2 * * *'
   workflow_dispatch:
@@ -51,9 +51,11 @@ jobs:
             echo '::error::Add the MAL_CLIENT_ID repository secret to refresh scores.'
             exit 1
           fi
+      - name: 构建发布页面
+        run: python build_site.py
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
-          path: site
+          path: dist
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: deployment
