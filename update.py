@@ -58,17 +58,39 @@ class Api:
         return json.loads(body)
 
 
+def ranked_bangumi(api):
+    entries = {}
+    payload = {'keyword': '', 'sort': 'rank', 'filter': {'type': [2], 'rank': ['>0', f'<={POOL_SIZE}']}}
+    offset = 0
+    expected = POOL_SIZE
+    while offset < expected:
+        query = urlencode({'limit': min(20, expected - offset), 'offset': offset})
+        response = api.get(f'{BANGUMI}/search/subjects?{query}', payload=payload)
+        page = response['data']
+        expected = min(expected, response['total'])
+        if not page:
+            break
+        entries.update((row['id'], row) for row in page)
+        offset += len(page)
+    if len(entries) != expected:
+        raise RuntimeError(f'Bangumi returned {len(entries)} unique candidates, expected {expected}.')
+    return entries
+
+
 def ranked_entries(api):
-    bangumi, mal = {}, {}
-    for offset in range(0, POOL_SIZE, 100):
-        query = urlencode({'limit': 100, 'offset': offset})
-        payload = {'keyword': '', 'sort': 'rank', 'filter': {'type': [2], 'rank': ['>0', f'<={POOL_SIZE}']}}
-        for row in api.get(f'{BANGUMI}/search/subjects?{query}', payload=payload)['data']:
-            bangumi[row['id']] = row
-        query = urlencode({'ranking_type': 'all', 'limit': 100, 'offset': offset, 'fields': MAL_FIELDS})
-        for result in api.get(f'{MAL}/anime/ranking?{query}')['data']:
-            row = result['node']
-            mal[row['id']] = row
+    bangumi = ranked_bangumi(api)
+    mal = {}
+    offset = 0
+    while offset < POOL_SIZE:
+        query = urlencode({'ranking_type': 'all', 'limit': min(100, POOL_SIZE - offset),
+                           'offset': offset, 'fields': MAL_FIELDS})
+        page = api.get(f'{MAL}/anime/ranking?{query}')['data']
+        if not page:
+            break
+        mal.update((result['node']['id'], result['node']) for result in page)
+        offset += len(page)
+    if len(mal) != POOL_SIZE:
+        raise RuntimeError(f'MyAnimeList returned {len(mal)} unique candidates, expected {POOL_SIZE}.')
     if not bangumi or not mal:
         raise RuntimeError('A source returned an empty candidate list; keeping the last published data.')
     return bangumi, mal
