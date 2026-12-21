@@ -46,20 +46,20 @@ class Api:
         if payload is not None:
             options.extend(['header = "Content-Type: application/json"',
                             'data-binary = ' + json.dumps(json.dumps(payload))])
-        delay = min_delay if min_delay is not None else (1.05 if host == 'api.jikan.moe' else 0.55)
+        delay = min_delay if min_delay is not None else (1.05 if host == 'api.jikan.moe' else 0.45)
         time.sleep(max(0, self.last_request.get(host, 0) + delay - time.monotonic()))
         self.last_request[host] = time.monotonic()
         # The client ID goes over stdin, so it stays out of process listings and command logs.
         curl = 'curl.exe' if os.name == 'nt' else 'curl'
         try:
             response = subprocess.run(
-                [curl, '-q', '-4', '--noproxy', '*', '--proto', '=https', '--silent', '--show-error', '--fail',
-                 '--connect-timeout', '12', '--max-time', '25',
+                [curl, '-q', '--noproxy', '*', '--proto', '=https', '--silent', '--show-error', '--fail',
+                 '--connect-timeout', '8', '--max-time', '15',
                  '--config', '-', '--write-out', '\n%{http_code}\n%{redirect_url}', '--url', url],
-                input=('\n'.join(options) + '\n').encode(), capture_output=True, timeout=40,
+                input=('\n'.join(options) + '\n').encode(), capture_output=True, timeout=25,
             )
         except subprocess.TimeoutExpired:
-            if retries < 4:
+            if retries < 2:
                 time.sleep(2 * (retries + 1))
                 return self.get(url, payload=payload, missing_ok=missing_ok, redirect_budget=redirect_budget,
                                 min_delay=min_delay, retries=retries + 1)
@@ -68,7 +68,7 @@ class Api:
             raise RuntimeError(f'Could not complete a direct curl request to {host}: {error.__class__.__name__}') from None
         rest, _, redirect = response.stdout.rpartition(b'\n')
         body, _, status = rest.rpartition(b'\n')
-        if (status == b'429' or status.startswith(b'5') or (response.returncode in (18, 28, 35, 52, 56) and status in (b'', b'000', b'200'))) and retries < 4:
+        if (status == b'429' or status.startswith(b'5') or (response.returncode in (18, 28, 35, 52, 56) and status in (b'', b'000', b'200'))) and retries < 2:
             time.sleep(2 * (retries + 1))
             return self.get(url, payload=payload, missing_ok=missing_ok, redirect_budget=redirect_budget,
                             min_delay=min_delay, retries=retries + 1)
@@ -164,12 +164,26 @@ def ranked_bangumi(api):
     return entries
 
 
-def mal_ranking_page(api, offset, size, include_nsfw=True):
-    params = {'ranking_type': 'all', 'limit': size, 'offset': offset, 'fields': MAL_FIELDS}
+def mal_ranking_page(api, offset, size, include_nsfw=True, ranking_type='all'):
+    params = {'ranking_type': ranking_type, 'limit': size, 'offset': offset, 'fields': MAL_FIELDS}
     if include_nsfw:
         params['nsfw'] = 'true'
     query = urlencode(params)
     return api.get(f'{MAL}/anime/ranking?{query}')['data']
+
+
+def ranked_mal_by_type(api, ranking_type, limit_total=POOL_SIZE, include_nsfw=True):
+    mal = {}
+    page_size = min(500, limit_total)
+    for offset in range(0, limit_total, page_size):
+        size = min(page_size, limit_total - offset)
+        page = mal_ranking_page(api, offset, size, include_nsfw=include_nsfw, ranking_type=ranking_type)
+        for result in page:
+            row = result['node']
+            mal[row['id']] = row
+        if len(page) < size:
+            break
+    return mal
 
 
 def mal_ranking_tail(api):
@@ -371,7 +385,7 @@ def write_dataset(data):
 
 
 def backfill_missing_from_snapshot(client_id, bangumi_token, snapshot_path):
-    """Preserve all existing entries and fetch only Bangumi-ranked pairs missing due to MAL NSFW filtering."""
+    """Fast backfill: pull MAL all + bypopularity with nsfw=true (~25s), then GET only missing Bangumi subjects."""
     previous = json.loads(Path(snapshot_path).read_text(encoding='utf-8'))
     existing_entries = {row['bangumi_id']: row for row in previous.get('entries') or []}
     if not existing_entries:
@@ -379,24 +393,61 @@ def backfill_missing_from_snapshot(client_id, bangumi_token, snapshot_path):
     print(f'Backfill mode: loaded {len(existing_entries)} existing titles from snapshot.', flush=True)
 
     api = Api(client_id, bangumi_token)
-    verify_bangumi_access(api)
-    # Quick diagnostic probe for Kaifuku Jutsushi (MAL 40750) to verify MAL NSFW / Jikan resolution.
+    # Single fast GET probe to confirm Bangumi R18 visibility and MAL NSFW access.
+    bgm_r18_probe = api.get(f'{BANGUMI}/subjects/43368', missing_ok=True)
+    if not bgm_r18_probe or bgm_r18_probe.get('id') != 43368:
+        raise RuntimeError('Bangumi R18 subject probe (43368) failed; check BANGUMI_ACCESS_TOKEN.')
     probe_row, probe_via = fetch_mal_item(api, 40750, allow_jikan=True)
-    print(f'MAL NSFW probe (40750): via={probe_via}, mean={probe_row.get("mean") if probe_row else None}, '
+    print(f'Probes OK: Bangumi R18 visible; MAL 40750 via={probe_via}, '
+          f'mean={probe_row.get("mean") if probe_row else None}, '
           f'votes={probe_row.get("num_scoring_users") if probe_row else None}.', flush=True)
 
     mapping = unique_pairs(api.get(MAPPING))
-    bangumi = ranked_bangumi(api)
-    missing_pairs = [(left, right) for left, right in mapping if left in bangumi and left not in existing_entries]
-    print(f'Backfill candidates in Bangumi top {POOL_SIZE} not yet in dataset: {len(missing_pairs)}.', flush=True)
+    mal_all = ranked_mal_by_type(api, 'all', POOL_SIZE, include_nsfw=True)
+    mal_pop = ranked_mal_by_type(api, 'bypopularity', POOL_SIZE, include_nsfw=True)
+    mal = {**mal_pop, **mal_all}
+    print(f'MAL fast scan complete: all={len(mal_all)}, bypopularity={len(mal_pop)}, union={len(mal)}.', flush=True)
 
-    mal = {}
-    fetch_missing(api, mal, [right for _, right in missing_pairs], '', 'MyAnimeList')
+    # Select mapped pairs not yet in the dataset where MAL has valid scores and either:
+    # - MAL marks them as NSFW (gray/black, previously hidden), OR
+    # - they are inside MAL top 10,000 ranked all.
+    candidate_pairs = []
+    for left, right in mapping:
+        if left in existing_entries:
+            continue
+        m = mal.get(right)
+        if not m or m.get('mean') is None or not m.get('num_scoring_users'):
+            continue
+        if m.get('nsfw') in ('gray', 'black') or right in mal_all:
+            candidate_pairs.append((left, right))
+    print(f'Missing MAL-scored candidates to fetch from Bangumi: {len(candidate_pairs)}.', flush=True)
+
+    bangumi = {}
+    failed_bgm = 0
+    for idx, (left, _) in enumerate(candidate_pairs, start=1):
+        try:
+            row = api.get(f'{BANGUMI}/subjects/{left}', missing_ok=True, min_delay=0.3)
+            if row and row.get('id') == left:
+                bangumi[left] = row
+        except RuntimeError:
+            failed_bgm += 1
+        if idx % 100 == 0 or idx == len(candidate_pairs):
+            print(f'Bangumi backfill GET: {idx}/{len(candidate_pairs)} checked '
+                  f'(fetched {len(bangumi)}, skipped {failed_bgm}).', flush=True)
 
     reasons = Counter()
     added = 0
-    for left, right in missing_pairs:
-        entry = combine(bangumi.get(left), mal.get(right), reasons=reasons)
+    for left, right in candidate_pairs:
+        bgm_row = bangumi.get(left)
+        if not bgm_row:
+            reasons['missing_bgm'] += 1
+            continue
+        bgm_rank = (bgm_row.get('rating') or {}).get('rank') or 0
+        # Keep if inside Bangumi top 10,000 OR inside MAL top 10,000 ranked all.
+        if not (0 < bgm_rank <= POOL_SIZE or right in mal_all):
+            reasons['outside_rank_pool'] += 1
+            continue
+        entry = combine(bgm_row, mal.get(right), reasons=reasons)
         if entry is not None:
             existing_entries[left] = entry
             added += 1
@@ -406,8 +457,8 @@ def backfill_missing_from_snapshot(client_id, bangumi_token, snapshot_path):
     data = {
         'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
         'candidate_limit': POOL_SIZE,
-        'bangumi_candidates': len(bangumi),
-        'mal_candidates': previous.get('mal_candidates') or POOL_SIZE,
+        'bangumi_candidates': previous.get('bangumi_candidates') or POOL_SIZE,
+        'mal_candidates': len(mal_all) or previous.get('mal_candidates') or POOL_SIZE,
         'mapped_candidates': max(previous.get('mapped_candidates') or 0, len(entries)),
         'includes_nsfw': True,
         'includes_mal_nsfw': True,
