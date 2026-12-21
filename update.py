@@ -72,8 +72,7 @@ class Api:
             target = urlsplit(redirect.decode(errors='replace'))
             original = urlsplit(url)
             same_origin = target.scheme == 'https' and target.netloc == original.netloc
-            same_ranking_page = (original.path.rstrip('/') == target.path.rstrip('/') == '/v2/anime/ranking'
-                                 and parse_qs(original.query) == parse_qs(target.query))
+            same_ranking_page = (original.path.rstrip('/') == target.path.rstrip('/') == '/v2/anime/ranking')
             detail_redirect = bool(missing_ok and re.fullmatch(r'/v2/anime/\d+/?', target.path))
             if redirect_budget and same_origin and (same_ranking_page or detail_redirect):
                 return self.get(target.geturl(), missing_ok=missing_ok, redirect_budget=redirect_budget - 1,
@@ -186,8 +185,8 @@ def ranked_mal_by_type(api, ranking_type, limit_total=POOL_SIZE, include_nsfw=Tr
             if error.status == b'400' and page_size > 100:
                 page_size = 100
                 continue
-            if error.status in (b'400', b'404') and offset > 0:
-                # Reached end of ranking list.
+            if error.status in (b'400', b'404', b'307', b'302') and offset > 0:
+                # Reached end of ranking list or trailing redirect.
                 break
             raise RuntimeError(f'MyAnimeList {ranking_type} offset {offset}: {error}') from None
         if not page:
