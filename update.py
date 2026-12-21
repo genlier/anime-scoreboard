@@ -345,7 +345,6 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
     used_mal = {right for _, right in existing_pairs}
 
     bgm_by_title = defaultdict(list)
-    bgm_by_title_year = defaultdict(list)
     for bgm_id in rated_bgm_ids:
         if bgm_id in used_bgm:
             continue
@@ -354,12 +353,8 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
         if not key:
             continue
         bgm_by_title[key].append(bgm_id)
-        year = date_year(row.get('date'))
-        if year:
-            bgm_by_title_year[(key, year)].append(bgm_id)
 
     mal_by_title = defaultdict(list)
-    mal_by_title_year = defaultdict(list)
     for mal_id, row in mal.items():
         if mal_id in used_mal:
             continue
@@ -368,42 +363,35 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
         alt = row.get('alternative_titles') or {}
         keys = {normalize_title_key(alt.get('ja')), normalize_title_key(row.get('title'))}
         keys.discard('')
-        year = date_year(row.get('start_date'))
         for key in keys:
             mal_by_title[key].append(mal_id)
-            if year:
-                mal_by_title_year[(key, year)].append(mal_id)
 
     extra_pairs = []
-    # Pass 1: unique exact title across the entire unmapped pools.
+    # For each shared normalized title, filter candidate (bgm, mal) pairs through combine()
+    # (which enforces valid scores, year diff <= 1, and matching finished episode counts),
+    # then accept only strictly 1-to-1 surviving pairs (e.g., rescues 4-ep OVA colliding with a 1-ep special).
     for key, bgm_ids in bgm_by_title.items():
-        if len(bgm_ids) != 1:
+        mal_ids = mal_by_title.get(key)
+        if not mal_ids:
             continue
-        mal_ids = mal_by_title.get(key) or []
-        if len(mal_ids) != 1:
+        valid = []
+        for left in bgm_ids:
+            if left in used_bgm:
+                continue
+            for right in mal_ids:
+                if right in used_mal:
+                    continue
+                if combine(bangumi_all.get(left), mal.get(right)) is not None:
+                    valid.append((left, right))
+        if not valid:
             continue
-        left, right = bgm_ids[0], mal_ids[0]
-        if left in used_bgm or right in used_mal:
-            continue
-        if combine(bangumi_all.get(left), mal.get(right)) is not None:
-            extra_pairs.append((left, right))
-            used_bgm.add(left)
-            used_mal.add(right)
-
-    # Pass 2: unique (title, year) pair when the same title exists in multiple years.
-    for (key, year), bgm_ids in bgm_by_title_year.items():
-        if len(bgm_ids) != 1:
-            continue
-        mal_ids = mal_by_title_year.get((key, year)) or []
-        if len(mal_ids) != 1:
-            continue
-        left, right = bgm_ids[0], mal_ids[0]
-        if left in used_bgm or right in used_mal:
-            continue
-        if combine(bangumi_all.get(left), mal.get(right)) is not None:
-            extra_pairs.append((left, right))
-            used_bgm.add(left)
-            used_mal.add(right)
+        left_counts = Counter(left for left, _ in valid)
+        right_counts = Counter(right for _, right in valid)
+        for left, right in valid:
+            if left_counts[left] == 1 and right_counts[right] == 1 and left not in used_bgm and right not in used_mal:
+                extra_pairs.append((left, right))
+                used_bgm.add(left)
+                used_mal.add(right)
 
     return extra_pairs
 
