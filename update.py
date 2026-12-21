@@ -19,9 +19,7 @@ BANGUMI_ARCHIVE_LATEST = 'https://raw.githubusercontent.com/bangumi/Archive/mast
 MAL = 'https://api.myanimelist.net/v2'
 JIKAN = 'https://api.jikan.moe/v4'
 MAPPING = 'https://rhilip.github.io/BangumiExtLinker/data/anime_map.json'
-POOL_SIZE = 20_000
-DETAIL_BATCH_SIZE = 200
-MAX_EXTRA_MAL_LOOKUPS = 400
+POOL_SIZE = 40_000
 MAL_FIELDS = 'mean,num_scoring_users,alternative_titles,start_date,media_type,num_episodes,status,nsfw'
 
 
@@ -265,21 +263,79 @@ def fetch_mal_item(api, item_id, *, allow_jikan=True):
     return None, 'mal'
 
 
-def unique_pairs(rows):
-    pairs = set()
+def resolve_mapping_pairs(rows, bangumi_all, mal):
+    """Return 1-to-1 mapped pairs, cleanly disambiguating duplicate mal_id conflicts via date/episode/title checks."""
+    raw_pairs = set()
     for row in rows:
         left, right = str(row.get('bgm_id', '')), str(row.get('mal_id', ''))
         if left.isascii() and left.isdecimal() and right.isascii() and right.isdecimal():
-            pairs.add((int(left), int(right)))
-    left_count = Counter(left for left, _ in pairs)
-    right_count = Counter(right for _, right in pairs)
-    return sorted((left, right) for left, right in pairs if left_count[left] == right_count[right] == 1)
+            raw_pairs.add((int(left), int(right)))
+
+    by_bgm = defaultdict(set)
+    by_mal = defaultdict(set)
+    for left, right in raw_pairs:
+        by_bgm[left].add(right)
+        by_mal[right].add(left)
+
+    resolved = []
+    used_bgm = set()
+    used_mal = set()
+    rescued = 0
+
+    # 1. Clean 1-to-1 pairs first.
+    for left, right in sorted(raw_pairs):
+        if len(by_bgm[left]) == 1 and len(by_mal[right]) == 1:
+            resolved.append((left, right))
+            used_bgm.add(left)
+            used_mal.add(right)
+
+    # 2. Disambiguate duplicate mal_id groups (e.g. Hunter x Hunter 1999 vs Russian short, One Piece 1999 vs 2027 remake).
+    for mal_id, bgm_ids in sorted(by_mal.items()):
+        if mal_id in used_mal or len(bgm_ids) <= 1:
+            continue
+        mal_row = mal.get(mal_id)
+        if not mal_row:
+            continue
+        valid = []
+        for bgm_id in sorted(bgm_ids):
+            if bgm_id in used_bgm or len(by_bgm[bgm_id]) != 1:
+                continue
+            bgm_row = bangumi_all.get(bgm_id)
+            if combine(bgm_row, mal_row) is not None:
+                valid.append(bgm_id)
+        winner = None
+        if len(valid) == 1:
+            winner = valid[0]
+        elif len(valid) > 1:
+            mal_date = mal_row.get('start_date') or ''
+            exact_date = [bid for bid in valid if mal_date and (bangumi_all[bid].get('date') or '') == mal_date]
+            if len(exact_date) == 1:
+                winner = exact_date[0]
+            else:
+                alt = mal_row.get('alternative_titles') or {}
+                mal_keys = {normalize_title_key(alt.get('ja')), normalize_title_key(mal_row.get('title'))} - {''}
+                exact_title = [bid for bid in valid if normalize_title_key(bangumi_all[bid].get('name')) in mal_keys]
+                if len(exact_title) == 1:
+                    winner = exact_title[0]
+                else:
+                    ranked_by_votes = sorted(valid, key=lambda bid: (bangumi_all[bid].get('rating') or {}).get('total', 0), reverse=True)
+                    top_votes = (bangumi_all[ranked_by_votes[0]].get('rating') or {}).get('total', 0)
+                    second_votes = (bangumi_all[ranked_by_votes[1]].get('rating') or {}).get('total', 0)
+                    if top_votes >= 100 and top_votes >= second_votes * 10:
+                        winner = ranked_by_votes[0]
+        if winner is not None:
+            resolved.append((winner, mal_id))
+            used_bgm.add(winner)
+            used_mal.add(mal_id)
+            rescued += 1
+
+    return resolved, rescued
 
 
 def normalize_title_key(value):
     if not value:
         return ''
-    text = unicodedata.normalize('NFKC', str(value)).casefold()
+    text = unicodedata.normalize('NFKC', str(value)).replace('×', 'x').casefold()
     cleaned = ''.join(ch for ch in text if ch.isalnum())
     return cleaned if len(cleaned) >= 3 and not cleaned.isdecimal() else ''
 
@@ -401,6 +457,7 @@ def matches_scope(data):
                 and data.get('includes_nsfw') is True
                 and data.get('includes_mal_nsfw') is True
                 and data.get('secondary_title_matched') is True
+                and data.get('conflict_disambiguated') is True
                 and data.get('bangumi_candidates', 0) > 0
                 and data.get('mal_candidates', 0) > 0 and data.get('entries'))
 
@@ -415,43 +472,16 @@ def write_dataset(data):
 def update(client_id):
     api = Api(client_id)
     bangumi_all, bangumi_rated = load_bangumi_archive(api)
-    mapping = unique_pairs(api.get(MAPPING, min_delay=0))
+    mapping_rows = api.get(MAPPING, min_delay=0)
 
+    # Pull full MAL catalog via all + bypopularity (stops automatically at end of list, ~45-60s total).
     mal_all = ranked_mal_by_type(api, 'all', POOL_SIZE, include_nsfw=True)
     mal_pop = ranked_mal_by_type(api, 'bypopularity', POOL_SIZE, include_nsfw=True)
     mal = {**mal_pop, **mal_all}
-    print(f'MAL union pool: {len(mal)} entries.', flush=True)
+    print(f'MAL full union pool: {len(mal)} entries.', flush=True)
 
-    # Primary pairs from BangumiExtLinker where Bangumi has a rating (or MAL is in the pool).
-    primary_pairs = [
-        (left, right) for left, right in mapping
-        if left in bangumi_rated or right in mal
-    ]
-
-    # Fetch individual MAL entries only for high-priority Bangumi-rated items missing from the 20k MAL union.
-    missing_mal = [
-        (bangumi_all[left]['rating']['total'], right)
-        for left, right in primary_pairs
-        if left in bangumi_rated and right not in mal
-    ]
-    missing_mal.sort(reverse=True)
-    to_fetch = [right for _, right in missing_mal[:MAX_EXTRA_MAL_LOOKUPS]]
-    print(f'Primary mapped pairs: {len(primary_pairs)}. Fetching top {len(to_fetch)}/{len(missing_mal)} '
-          f'remaining MAL IDs individually.', flush=True)
-
-    jikan_hits = 0
-    for idx, mal_id in enumerate(to_fetch, start=1):
-        try:
-            row, via = fetch_mal_item(api, mal_id, allow_jikan=True)
-            if row and row.get('id') == mal_id:
-                mal[mal_id] = row
-                if via == 'jikan':
-                    jikan_hits += 1
-        except RuntimeError:
-            pass
-        if idx % DETAIL_BATCH_SIZE == 0 or idx == len(to_fetch):
-            print(f'MyAnimeList: checked {idx}/{len(to_fetch)} additional IDs '
-                  f'(Jikan fallback hits: {jikan_hits}).', flush=True)
+    primary_pairs, rescued_conflicts = resolve_mapping_pairs(mapping_rows, bangumi_all, mal)
+    print(f'Primary mapped pairs: {len(primary_pairs)} (rescued {rescued_conflicts} duplicate-ID conflicts).', flush=True)
 
     # Secondary strict 1-to-1 title matcher for entries missing from BangumiExtLinker (e.g., Rance 01).
     secondary_pairs = match_unmapped_by_title(bangumi_all, bangumi_rated, mal, primary_pairs)
@@ -473,10 +503,12 @@ def update(client_id):
         'bangumi_candidates': len(bangumi_rated),
         'mal_candidates': len(mal),
         'mapped_candidates': len(all_pairs),
+        'rescued_conflicts': rescued_conflicts,
         'secondary_matched_count': len(secondary_pairs),
         'includes_nsfw': True,
         'includes_mal_nsfw': True,
         'secondary_title_matched': True,
+        'conflict_disambiguated': True,
         'entries': entries,
     }
     write_dataset(data)
