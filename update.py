@@ -134,6 +134,7 @@ def normalize_archive_subject(raw):
         'name': raw.get('name') or '',
         'name_cn': raw.get('name_cn') or '',
         'aliases': parse_archive_aliases(infobox),
+        'platform': str(raw.get('platform') or '').strip(),
         'date': raw.get('date') or '',
         'eps': parse_archive_eps(infobox),
         'nsfw': bool(raw.get('nsfw')),
@@ -394,6 +395,66 @@ def strip_generic_suffix(key):
     return key
 
 
+def bgm_platform_to_mal_type(platform):
+    p = str(platform or '').strip().lower()
+    if p == 'tv':
+        return 'tv'
+    if p == 'ova':
+        return 'ova'
+    if p in ('web', 'ona'):
+        return 'ona'
+    if p in ('剧场版', 'movie'):
+        return 'movie'
+    return ''
+
+
+def pick_unique_mal_for_bgm(bgm_row, mal_ids, mal):
+    """When one Bangumi anime collides with multiple same-title MAL entries (e.g., OVA vs DVD bonus Special),
+    prefer exact platform/media_type match and non-special main work."""
+    if len(mal_ids) == 1:
+        return mal_ids[0]
+    expected_type = bgm_platform_to_mal_type(bgm_row.get('platform'))
+    if expected_type:
+        same_type = [mid for mid in mal_ids if (mal[mid].get('media_type') or '') == expected_type]
+        if len(same_type) == 1:
+            return same_type[0]
+    non_special = [mid for mid in mal_ids if (mal[mid].get('media_type') or '') not in ('special', 'tv_special', 'music', 'cm', 'pv')]
+    if len(non_special) == 1:
+        return non_special[0]
+    pool = non_special or mal_ids
+    ranked = sorted(pool, key=lambda mid: mal[mid].get('num_scoring_users') or 0, reverse=True)
+    top_votes = mal[ranked[0]].get('num_scoring_users') or 0
+    second_votes = mal[ranked[1]].get('num_scoring_users') or 0
+    if top_votes >= 500 and top_votes >= second_votes * 4:
+        return ranked[0]
+    return None
+
+
+def commit_valid_pairs(valid, bangumi_all, mal, used_bgm, used_mal, extra_pairs):
+    if not valid:
+        return
+    by_left = defaultdict(list)
+    right_counts = Counter(right for _, right in valid)
+    for left, right in valid:
+        by_left[left].append(right)
+    # 1. Strictly 1-to-1 pairs first.
+    for left, rights in by_left.items():
+        if len(rights) == 1 and right_counts[rights[0]] == 1 and left not in used_bgm and rights[0] not in used_mal:
+            extra_pairs.append((left, rights[0]))
+            used_bgm.add(left)
+            used_mal.add(rights[0])
+    # 2. Disambiguate 1-Bangumi-to-many-MAL collisions (e.g., OVA vs DVD bonus Special sharing same Japanese title).
+    for left, rights in by_left.items():
+        if left in used_bgm or len(rights) <= 1:
+            continue
+        available_rights = [r for r in rights if r not in used_mal and right_counts[r] == 1]
+        if not available_rights:
+            continue
+        winner = pick_unique_mal_for_bgm(bangumi_all[left], available_rights, mal)
+        if winner is not None:
+            extra_pairs.append((left, winner))
+            used_bgm.add(left)
+            used_mal.add(winner)
 def cjk_overlap_stats(a, b):
     a_cjk = ''.join(ch for ch in a if '\u3040' <= ch <= '\u30ff' or '\u4e00' <= ch <= '\u9fff')
     b_cjk = ''.join(ch for ch in b if '\u3040' <= ch <= '\u30ff' or '\u4e00' <= ch <= '\u9fff')
@@ -452,15 +513,7 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
                     continue
                 if combine(bangumi_all.get(left), mal.get(right)) is not None:
                     valid.append((left, right))
-        if not valid:
-            continue
-        left_counts = Counter(left for left, _ in valid)
-        right_counts = Counter(right for _, right in valid)
-        for left, right in valid:
-            if left_counts[left] == 1 and right_counts[right] == 1 and left not in used_bgm and right not in used_mal:
-                extra_pairs.append((left, right))
-                used_bgm.add(left)
-                used_mal.add(right)
+        commit_valid_pairs(valid, bangumi_all, mal, used_bgm, used_mal, extra_pairs)
 
     # Stage B: partial-title / romanization-vs-kana fallback (e.g., "Rance 〜砂漠のガーディアン〜" vs "ランス ~砂漠のガーディアン~").
     # Bucket remaining unmapped items by year (allowing +-1 year) and require strong CJK substring overlap
@@ -504,14 +557,7 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
                 if (cjk_overlap >= 5 and cjk_ratio >= 0.5) or (same_exact_date and sim >= 0.6):
                     fuzzy_valid.append((bgm_id, mal_id))
 
-    if fuzzy_valid:
-        left_counts = Counter(left for left, _ in fuzzy_valid)
-        right_counts = Counter(right for _, right in fuzzy_valid)
-        for left, right in fuzzy_valid:
-            if left_counts[left] == 1 and right_counts[right] == 1 and left not in used_bgm and right not in used_mal:
-                extra_pairs.append((left, right))
-                used_bgm.add(left)
-                used_mal.add(right)
+    commit_valid_pairs(fuzzy_valid, bangumi_all, mal, used_bgm, used_mal, extra_pairs)
 
     return extra_pairs
 
