@@ -53,15 +53,14 @@ class Api:
         curl = 'curl.exe' if os.name == 'nt' else 'curl'
         try:
             response = subprocess.run(
-                [curl, '-q', '--noproxy', '*', '--proto', '=https', '--silent', '--show-error', '--fail',
+                [curl, '-q', '-4', '--noproxy', '*', '--proto', '=https', '--silent', '--show-error', '--fail',
                  '--connect-timeout', '12', '--max-time', '25',
-                 '--retry', '3', '--retry-delay', '2', '--retry-all-errors', '--retry-max-time', '60',
                  '--config', '-', '--write-out', '\n%{http_code}\n%{redirect_url}', '--url', url],
-                input=('\n'.join(options) + '\n').encode(), capture_output=True, timeout=90,
+                input=('\n'.join(options) + '\n').encode(), capture_output=True, timeout=40,
             )
         except subprocess.TimeoutExpired:
-            if retries < 3:
-                time.sleep(4 * (retries + 1))
+            if retries < 4:
+                time.sleep(2 * (retries + 1))
                 return self.get(url, payload=payload, missing_ok=missing_ok, redirect_budget=redirect_budget,
                                 min_delay=min_delay, retries=retries + 1)
             raise RuntimeError(f'Could not complete a direct curl request to {host}: TimeoutExpired') from None
@@ -69,8 +68,8 @@ class Api:
             raise RuntimeError(f'Could not complete a direct curl request to {host}: {error.__class__.__name__}') from None
         rest, _, redirect = response.stdout.rpartition(b'\n')
         body, _, status = rest.rpartition(b'\n')
-        if (status == b'429' or status.startswith(b'5') or (response.returncode in (28, 35, 52, 56) and status in (b'', b'000'))) and retries < 3:
-            time.sleep(4 * (retries + 1))
+        if (status == b'429' or status.startswith(b'5') or (response.returncode in (18, 28, 35, 52, 56) and status in (b'', b'000', b'200'))) and retries < 4:
+            time.sleep(2 * (retries + 1))
             return self.get(url, payload=payload, missing_ok=missing_ok, redirect_budget=redirect_budget,
                             min_delay=min_delay, retries=retries + 1)
         if status == b'404' and missing_ok:
@@ -99,7 +98,14 @@ class Api:
             raise RuntimeError(f'Direct curl request to {host} failed (curl code {response.returncode}).')
         if status != b'200':
             raise ApiStatusError(status, f'{host} did not return HTTP 200 (status {status.decode(errors="replace")}).')
-        return json.loads(body)
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            if retries < 4:
+                time.sleep(2 * (retries + 1))
+                return self.get(url, payload=payload, missing_ok=missing_ok, redirect_budget=redirect_budget,
+                                min_delay=min_delay, retries=retries + 1)
+            raise
 
 
 def bangumi_rank_query(first, last, nsfw=None):
@@ -260,10 +266,10 @@ def fetch_mal_item(api, item_id, *, allow_jikan=True):
             row = api.get(f'{MAL}/anime/{item_id}?{fallback_query}', missing_ok=True)
         else:
             raise
-    if row and row.get('id') == item_id and row.get('mean') is not None and row.get('num_scoring_users'):
+    if row and row.get('id') == item_id:
         return row, 'mal'
     if not allow_jikan:
-        return row if row and row.get('id') == item_id else None, 'mal'
+        return None, 'mal'
     try:
         jikan_payload = api.get(f'{JIKAN}/anime/{item_id}', missing_ok=True)
         normalized = normalize_jikan(jikan_payload)
