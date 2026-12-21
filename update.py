@@ -167,7 +167,8 @@ def load_bangumi_archive(api):
         rated_ids = set()
         nsfw_count = 0
         with zipfile.ZipFile(zip_path) as zf:
-            subject_member = next((name for name in zf.namelist() if name.endswith('subject.jsonlines')), None)
+            names = zf.namelist()
+            subject_member = next((name for name in names if name.endswith('subject.jsonlines')), None)
             if not subject_member:
                 raise RuntimeError('Bangumi archive did not contain subject.jsonlines.')
             with zf.open(subject_member) as stream:
@@ -183,6 +184,30 @@ def load_bangumi_archive(api):
                         rated_ids.add(norm['id'])
                         if norm['nsfw']:
                             nsfw_count += 1
+
+            episode_member = next((name for name in names if name.endswith('episode.jsonlines')), None)
+            if episode_member:
+                main_counts = Counter()
+                sp_counts = Counter()
+                with zf.open(episode_member) as stream:
+                    for raw_line in stream:
+                        if not raw_line.strip():
+                            continue
+                        ep = json.loads(raw_line)
+                        sid = ep.get('subject_id')
+                        if sid not in all_anime:
+                            continue
+                        ep_type = ep.get('type')
+                        if ep_type == 0:
+                            main_counts[sid] += 1
+                        elif ep_type == 1:
+                            sp_counts[sid] += 1
+                for sid, count in main_counts.items():
+                    all_anime[sid]['main_eps'] = count
+                for sid, count in sp_counts.items():
+                    all_anime[sid]['sp_eps'] = count
+                print(f'Episode table loaded: {len(main_counts)} anime with main eps, '
+                      f'{len(sp_counts)} with SP/side-story eps.', flush=True)
         print(f'Bangumi archive loaded: {len(all_anime)} total anime, {len(rated_ids)} with valid ratings '
               f'(including {nsfw_count} R18/NSFW).', flush=True)
         return all_anime, rated_ids
@@ -467,7 +492,7 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
                 if mal_id in used_mal:
                     continue
                 mal_row = mal[mal_id]
-                if combine(bgm_row, mal_row) is None:
+                if combine(bgm_row, mal_row, allow_date_ep_fallback=False) is None:
                     continue
                 alt = mal_row.get('alternative_titles') or {}
                 mal_ja_key = strip_generic_suffix(normalize_title_key(alt.get('ja') or mal_row.get('title')))
@@ -502,7 +527,41 @@ def score_value(value):
     return int(Decimal(str(value)) * 100)
 
 
-def combine(left, right, reasons=None):
+def bgm_episode_candidates(left):
+    candidates = set()
+    infobox_eps = left.get('eps')
+    main_eps = left.get('main_eps')
+    sp_eps = left.get('sp_eps')
+    if isinstance(infobox_eps, int) and infobox_eps > 0:
+        candidates.add(infobox_eps)
+    if isinstance(main_eps, int) and main_eps > 0:
+        candidates.add(main_eps)
+        if isinstance(sp_eps, int) and sp_eps > 0:
+            candidates.add(main_eps + sp_eps)
+    return candidates
+
+
+def episodes_compatible(left, right, bgm_date, mal_date, *, allow_date_ep_fallback=True):
+    mal_episodes = right.get('num_episodes')
+    if right.get('status') != 'finished_airing' or not mal_episodes:
+        return True
+    candidates = bgm_episode_candidates(left)
+    if not candidates:
+        return True
+    if mal_episodes in candidates:
+        return True
+    if not allow_date_ep_fallback:
+        return False
+    same_exact_date = bool(bgm_date and len(bgm_date) == 10 and bgm_date == (mal_date or ''))
+    if not same_exact_date:
+        return False
+    # Never match a 1-episode movie/special to a multi-episode series (>= 4 eps).
+    if (mal_episodes == 1 and min(candidates) >= 4) or (max(candidates) == 1 and mal_episodes >= 4):
+        return False
+    return any(abs(b - mal_episodes) <= 2 or (max(b, mal_episodes) / min(b, mal_episodes) <= 1.6) for b in candidates)
+
+
+def combine(left, right, reasons=None, *, allow_date_ep_fallback=True):
     if not left or not right:
         if reasons is not None:
             reasons['missing_side'] += 1
@@ -519,8 +578,7 @@ def combine(left, right, reasons=None):
         if reasons is not None:
             reasons['year_mismatch'] += 1
         return None
-    bgm_episodes, mal_episodes = left.get('eps'), right.get('num_episodes')
-    if right.get('status') == 'finished_airing' and bgm_episodes and mal_episodes and bgm_episodes != mal_episodes:
+    if not episodes_compatible(left, right, bgm_date, mal_date, allow_date_ep_fallback=allow_date_ep_fallback):
         if reasons is not None:
             reasons['episode_mismatch'] += 1
         return None
@@ -547,6 +605,7 @@ def matches_scope(data):
                 and data.get('secondary_title_matched') is True
                 and data.get('conflict_disambiguated') is True
                 and data.get('includes_bgm_aliases') is True
+                and data.get('includes_episode_split') is True
                 and data.get('bangumi_candidates', 0) > 0
                 and data.get('mal_candidates', 0) > 0 and data.get('entries'))
 
@@ -599,6 +658,7 @@ def update(client_id):
         'secondary_title_matched': True,
         'conflict_disambiguated': True,
         'includes_bgm_aliases': True,
+        'includes_episode_split': True,
         'entries': entries,
     }
     write_dataset(data)
