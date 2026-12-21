@@ -54,16 +54,23 @@ class Api:
         try:
             response = subprocess.run(
                 [curl, '-q', '--noproxy', '*', '--proto', '=https', '--silent', '--show-error', '--fail',
-                 '--connect-timeout', '8', '--max-time', '20', '--retry', '2', '--retry-max-time', '45',
+                 '--connect-timeout', '12', '--max-time', '25',
+                 '--retry', '3', '--retry-delay', '2', '--retry-all-errors', '--retry-max-time', '60',
                  '--config', '-', '--write-out', '\n%{http_code}\n%{redirect_url}', '--url', url],
-                input=('\n'.join(options) + '\n').encode(), capture_output=True, timeout=70,
+                input=('\n'.join(options) + '\n').encode(), capture_output=True, timeout=90,
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+        except subprocess.TimeoutExpired:
+            if retries < 3:
+                time.sleep(4 * (retries + 1))
+                return self.get(url, payload=payload, missing_ok=missing_ok, redirect_budget=redirect_budget,
+                                min_delay=min_delay, retries=retries + 1)
+            raise RuntimeError(f'Could not complete a direct curl request to {host}: TimeoutExpired') from None
+        except FileNotFoundError as error:
             raise RuntimeError(f'Could not complete a direct curl request to {host}: {error.__class__.__name__}') from None
         rest, _, redirect = response.stdout.rpartition(b'\n')
         body, _, status = rest.rpartition(b'\n')
-        if status == b'429' and retries < 3:
-            time.sleep(3 * (retries + 1))
+        if (status == b'429' or status.startswith(b'5') or (response.returncode in (28, 35, 52, 56) and status in (b'', b'000'))) and retries < 3:
+            time.sleep(4 * (retries + 1))
             return self.get(url, payload=payload, missing_ok=missing_ok, redirect_budget=redirect_budget,
                             min_delay=min_delay, retries=retries + 1)
         if status == b'404' and missing_ok:
