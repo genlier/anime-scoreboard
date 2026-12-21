@@ -1,5 +1,5 @@
 """Build the public dataset from Bangumi official Archive and MyAnimeList API v2."""
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import time
+import unicodedata
 from urllib.parse import parse_qs, urlencode, urlsplit
 import zipfile
 
@@ -18,8 +19,9 @@ BANGUMI_ARCHIVE_LATEST = 'https://raw.githubusercontent.com/bangumi/Archive/mast
 MAL = 'https://api.myanimelist.net/v2'
 JIKAN = 'https://api.jikan.moe/v4'
 MAPPING = 'https://rhilip.github.io/BangumiExtLinker/data/anime_map.json'
-POOL_SIZE = 10_000
+POOL_SIZE = 20_000
 DETAIL_BATCH_SIZE = 200
+MAX_EXTRA_MAL_LOOKUPS = 400
 MAL_FIELDS = 'mean,num_scoring_users,alternative_titles,start_date,media_type,num_episodes,status,nsfw'
 
 
@@ -142,7 +144,7 @@ def load_bangumi_archive(api):
             raise RuntimeError(f'Failed to download Bangumi archive (curl {proc.returncode}): '
                                f'{proc.stderr.decode(errors="replace").strip()}')
         all_anime = {}
-        ranked_top = set()
+        rated_ids = set()
         nsfw_count = 0
         with zipfile.ZipFile(zip_path) as zf:
             subject_member = next((name for name in zf.namelist() if name.endswith('subject.jsonlines')), None)
@@ -157,14 +159,13 @@ def load_bangumi_archive(api):
                         continue
                     norm = normalize_archive_subject(row)
                     all_anime[norm['id']] = norm
-                    rank = norm['rating']['rank']
-                    if 0 < rank <= POOL_SIZE:
-                        ranked_top.add(norm['id'])
+                    if score_value(norm['rating']['score']) is not None and norm['rating']['total'] > 0:
+                        rated_ids.add(norm['id'])
                         if norm['nsfw']:
                             nsfw_count += 1
-        print(f'Bangumi archive loaded: {len(all_anime)} total anime, {len(ranked_top)} in ranks 1–{POOL_SIZE} '
+        print(f'Bangumi archive loaded: {len(all_anime)} total anime, {len(rated_ids)} with valid ratings '
               f'(including {nsfw_count} R18/NSFW).', flush=True)
-        return all_anime, ranked_top
+        return all_anime, rated_ids
 
 
 def mal_ranking_page(api, offset, size, include_nsfw=True, ranking_type='all'):
@@ -178,7 +179,8 @@ def mal_ranking_page(api, offset, size, include_nsfw=True, ranking_type='all'):
 def ranked_mal_by_type(api, ranking_type, limit_total=POOL_SIZE, include_nsfw=True):
     mal = {}
     page_size = min(500, limit_total)
-    for offset in range(0, limit_total, page_size):
+    offset = 0
+    while offset < limit_total:
         size = min(page_size, limit_total - offset)
         try:
             page = mal_ranking_page(api, offset, size, include_nsfw=include_nsfw, ranking_type=ranking_type)
@@ -186,10 +188,16 @@ def ranked_mal_by_type(api, ranking_type, limit_total=POOL_SIZE, include_nsfw=Tr
             if error.status == b'400' and page_size > 100:
                 page_size = 100
                 continue
+            if error.status in (b'400', b'404') and offset > 0:
+                # Reached end of ranking list.
+                break
             raise RuntimeError(f'MyAnimeList {ranking_type} offset {offset}: {error}') from None
+        if not page:
+            break
         for result in page:
             row = result['node']
             mal[row['id']] = row
+        offset += len(page)
         if len(page) < size:
             break
     print(f'MyAnimeList ({ranking_type}, nsfw={include_nsfw}): fetched {len(mal)} entries.', flush=True)
@@ -268,6 +276,83 @@ def unique_pairs(rows):
     return sorted((left, right) for left, right in pairs if left_count[left] == right_count[right] == 1)
 
 
+def normalize_title_key(value):
+    if not value:
+        return ''
+    text = unicodedata.normalize('NFKC', str(value)).casefold()
+    cleaned = ''.join(ch for ch in text if ch.isalnum())
+    return cleaned if len(cleaned) >= 3 and not cleaned.isdecimal() else ''
+
+
+def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
+    """Strict 1-to-1 secondary matcher for entries omitted by BangumiExtLinker (e.g., Rance 01)."""
+    used_bgm = {left for left, _ in existing_pairs}
+    used_mal = {right for _, right in existing_pairs}
+
+    bgm_by_title = defaultdict(list)
+    bgm_by_title_year = defaultdict(list)
+    for bgm_id in rated_bgm_ids:
+        if bgm_id in used_bgm:
+            continue
+        row = bangumi_all[bgm_id]
+        key = normalize_title_key(row.get('name'))
+        if not key:
+            continue
+        bgm_by_title[key].append(bgm_id)
+        year = date_year(row.get('date'))
+        if year:
+            bgm_by_title_year[(key, year)].append(bgm_id)
+
+    mal_by_title = defaultdict(list)
+    mal_by_title_year = defaultdict(list)
+    for mal_id, row in mal.items():
+        if mal_id in used_mal:
+            continue
+        if score_value(row.get('mean')) is None or not row.get('num_scoring_users'):
+            continue
+        alt = row.get('alternative_titles') or {}
+        keys = {normalize_title_key(alt.get('ja')), normalize_title_key(row.get('title'))}
+        keys.discard('')
+        year = date_year(row.get('start_date'))
+        for key in keys:
+            mal_by_title[key].append(mal_id)
+            if year:
+                mal_by_title_year[(key, year)].append(mal_id)
+
+    extra_pairs = []
+    # Pass 1: unique exact title across the entire unmapped pools.
+    for key, bgm_ids in bgm_by_title.items():
+        if len(bgm_ids) != 1:
+            continue
+        mal_ids = mal_by_title.get(key) or []
+        if len(mal_ids) != 1:
+            continue
+        left, right = bgm_ids[0], mal_ids[0]
+        if left in used_bgm or right in used_mal:
+            continue
+        if combine(bangumi_all.get(left), mal.get(right)) is not None:
+            extra_pairs.append((left, right))
+            used_bgm.add(left)
+            used_mal.add(right)
+
+    # Pass 2: unique (title, year) pair when the same title exists in multiple years.
+    for (key, year), bgm_ids in bgm_by_title_year.items():
+        if len(bgm_ids) != 1:
+            continue
+        mal_ids = mal_by_title_year.get((key, year)) or []
+        if len(mal_ids) != 1:
+            continue
+        left, right = bgm_ids[0], mal_ids[0]
+        if left in used_bgm or right in used_mal:
+            continue
+        if combine(bangumi_all.get(left), mal.get(right)) is not None:
+            extra_pairs.append((left, right))
+            used_bgm.add(left)
+            used_mal.add(right)
+
+    return extra_pairs
+
+
 def date_year(value):
     prefix = (value or '')[:4]
     return int(prefix) if prefix.isdecimal() else None
@@ -315,8 +400,9 @@ def matches_scope(data):
     return bool(data.get('generated_at') and data.get('candidate_limit') == POOL_SIZE
                 and data.get('includes_nsfw') is True
                 and data.get('includes_mal_nsfw') is True
-                and 0 < data.get('bangumi_candidates', 0) <= POOL_SIZE
-                and data.get('mal_candidates') == POOL_SIZE and data.get('entries'))
+                and data.get('secondary_title_matched') is True
+                and data.get('bangumi_candidates', 0) > 0
+                and data.get('mal_candidates', 0) > 0 and data.get('entries'))
 
 
 def write_dataset(data):
@@ -328,25 +414,33 @@ def write_dataset(data):
 
 def update(client_id):
     api = Api(client_id)
-    bangumi_all, bangumi_top = load_bangumi_archive(api)
+    bangumi_all, bangumi_rated = load_bangumi_archive(api)
     mapping = unique_pairs(api.get(MAPPING, min_delay=0))
 
     mal_all = ranked_mal_by_type(api, 'all', POOL_SIZE, include_nsfw=True)
     mal_pop = ranked_mal_by_type(api, 'bypopularity', POOL_SIZE, include_nsfw=True)
     mal = {**mal_pop, **mal_all}
+    print(f'MAL union pool: {len(mal)} entries.', flush=True)
 
-    # Include any mapped pair in Bangumi top 10,000, MAL top 10,000 (all), or MAL top 10,000 (bypopularity NSFW).
-    pairs = [
+    # Primary pairs from BangumiExtLinker where Bangumi has a rating (or MAL is in the pool).
+    primary_pairs = [
         (left, right) for left, right in mapping
-        if left in bangumi_top
-        or right in mal_all
-        or (right in mal_pop and mal_pop[right].get('nsfw') in ('gray', 'black'))
+        if left in bangumi_rated or right in mal
     ]
-    missing_mal = [right for _, right in pairs if right not in mal]
-    print(f'Candidate pairs: {len(pairs)}. Remaining MAL IDs to fetch individually: {len(missing_mal)}.', flush=True)
+
+    # Fetch individual MAL entries only for high-priority Bangumi-rated items missing from the 20k MAL union.
+    missing_mal = [
+        (bangumi_all[left]['rating']['total'], right)
+        for left, right in primary_pairs
+        if left in bangumi_rated and right not in mal
+    ]
+    missing_mal.sort(reverse=True)
+    to_fetch = [right for _, right in missing_mal[:MAX_EXTRA_MAL_LOOKUPS]]
+    print(f'Primary mapped pairs: {len(primary_pairs)}. Fetching top {len(to_fetch)}/{len(missing_mal)} '
+          f'remaining MAL IDs individually.', flush=True)
 
     jikan_hits = 0
-    for idx, mal_id in enumerate(missing_mal, start=1):
+    for idx, mal_id in enumerate(to_fetch, start=1):
         try:
             row, via = fetch_mal_item(api, mal_id, allow_jikan=True)
             if row and row.get('id') == mal_id:
@@ -355,13 +449,18 @@ def update(client_id):
                     jikan_hits += 1
         except RuntimeError:
             pass
-        if idx % DETAIL_BATCH_SIZE == 0 or idx == len(missing_mal):
-            print(f'MyAnimeList: checked {idx}/{len(missing_mal)} additional IDs '
+        if idx % DETAIL_BATCH_SIZE == 0 or idx == len(to_fetch):
+            print(f'MyAnimeList: checked {idx}/{len(to_fetch)} additional IDs '
                   f'(Jikan fallback hits: {jikan_hits}).', flush=True)
 
+    # Secondary strict 1-to-1 title matcher for entries missing from BangumiExtLinker (e.g., Rance 01).
+    secondary_pairs = match_unmapped_by_title(bangumi_all, bangumi_rated, mal, primary_pairs)
+    print(f'Secondary title-matched pairs added: {len(secondary_pairs)}.', flush=True)
+
+    all_pairs = primary_pairs + secondary_pairs
     reasons = Counter()
     entries = []
-    for left, right in pairs:
+    for left, right in all_pairs:
         entry = combine(bangumi_all.get(left), mal.get(right), reasons=reasons)
         if entry is not None:
             entries.append(entry)
@@ -371,11 +470,13 @@ def update(client_id):
     data = {
         'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
         'candidate_limit': POOL_SIZE,
-        'bangumi_candidates': len(bangumi_top),
-        'mal_candidates': len(mal_all),
-        'mapped_candidates': len(pairs),
+        'bangumi_candidates': len(bangumi_rated),
+        'mal_candidates': len(mal),
+        'mapped_candidates': len(all_pairs),
+        'secondary_matched_count': len(secondary_pairs),
         'includes_nsfw': True,
         'includes_mal_nsfw': True,
+        'secondary_title_matched': True,
         'entries': entries,
     }
     write_dataset(data)
