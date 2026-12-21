@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
+from difflib import SequenceMatcher
 import json
 import os
 from pathlib import Path
@@ -104,15 +105,37 @@ def parse_archive_eps(infobox):
     return int(match.group(1)) if match else None
 
 
+def parse_archive_aliases(infobox):
+    if not infobox:
+        return []
+    text = str(infobox)
+    aliases = []
+    block = re.search(r'\|\s*别名\s*=\s*\{([^}]*)\}', text)
+    if block:
+        for item in re.findall(r'\[([^\[\]\r\n]+)\]', block.group(1)):
+            value = item.split('|', 1)[-1].strip()
+            if value:
+                aliases.append(value)
+    else:
+        single = re.search(r'\|\s*别名\s*=\s*([^\r\n|{}]+)', text)
+        if single:
+            value = single.group(1).strip()
+            if value:
+                aliases.append(value)
+    return list(dict.fromkeys(aliases))
+
+
 def normalize_archive_subject(raw):
     details = raw.get('score_details') or {}
     total = sum(int(v) for v in details.values() if isinstance(v, (int, float)) or str(v).isdecimal())
+    infobox = raw.get('infobox')
     return {
         'id': raw['id'],
         'name': raw.get('name') or '',
         'name_cn': raw.get('name_cn') or '',
+        'aliases': parse_archive_aliases(infobox),
         'date': raw.get('date') or '',
-        'eps': parse_archive_eps(raw.get('infobox')),
+        'eps': parse_archive_eps(infobox),
         'nsfw': bool(raw.get('nsfw')),
         'rating': {
             'score': raw.get('score'),
@@ -339,8 +362,24 @@ def normalize_title_key(value):
     return cleaned if len(cleaned) >= 3 and not cleaned.isdecimal() else ''
 
 
+def strip_generic_suffix(key):
+    for suffix in ('theanimation', 'animation', 'ova', 'oad', 'ona', 'special', 'movie'):
+        if key.endswith(suffix) and len(key) > len(suffix) + 3:
+            key = key[:-len(suffix)]
+    return key
+
+
+def cjk_overlap_stats(a, b):
+    a_cjk = ''.join(ch for ch in a if '\u3040' <= ch <= '\u30ff' or '\u4e00' <= ch <= '\u9fff')
+    b_cjk = ''.join(ch for ch in b if '\u3040' <= ch <= '\u30ff' or '\u4e00' <= ch <= '\u9fff')
+    if len(a_cjk) < 5 or len(b_cjk) < 5:
+        return 0, 0.0
+    size = SequenceMatcher(None, a_cjk, b_cjk).find_longest_match(0, len(a_cjk), 0, len(b_cjk)).size
+    return size, size / min(len(a_cjk), len(b_cjk))
+
+
 def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
-    """Strict 1-to-1 secondary matcher for entries omitted by BangumiExtLinker (e.g., Rance 01)."""
+    """Strict 1-to-1 secondary matcher using all Bangumi/MAL aliases plus shared-date/CJK-substring fallback."""
     used_bgm = {left for left, _ in existing_pairs}
     used_mal = {right for _, right in existing_pairs}
 
@@ -349,10 +388,12 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
         if bgm_id in used_bgm:
             continue
         row = bangumi_all[bgm_id]
-        key = normalize_title_key(row.get('name'))
-        if not key:
-            continue
-        bgm_by_title[key].append(bgm_id)
+        keys = {normalize_title_key(row.get('name'))}
+        for alias in row.get('aliases') or []:
+            keys.add(normalize_title_key(alias))
+        keys.discard('')
+        for key in keys:
+            bgm_by_title[key].append(bgm_id)
 
     mal_by_title = defaultdict(list)
     for mal_id, row in mal.items():
@@ -361,15 +402,18 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
         if score_value(row.get('mean')) is None or not row.get('num_scoring_users'):
             continue
         alt = row.get('alternative_titles') or {}
-        keys = {normalize_title_key(alt.get('ja')), normalize_title_key(row.get('title'))}
+        keys = {
+            normalize_title_key(alt.get('ja')),
+            normalize_title_key(row.get('title')),
+            normalize_title_key(alt.get('en')),
+            *(normalize_title_key(s) for s in (alt.get('synonyms') or [])),
+        }
         keys.discard('')
         for key in keys:
             mal_by_title[key].append(mal_id)
 
     extra_pairs = []
-    # For each shared normalized title, filter candidate (bgm, mal) pairs through combine()
-    # (which enforces valid scores, year diff <= 1, and matching finished episode counts),
-    # then accept only strictly 1-to-1 surviving pairs (e.g., rescues 4-ep OVA colliding with a 1-ep special).
+    # Stage A: exact normalized title/alias bucket, filtered through combine() before 1-to-1 check.
     for key, bgm_ids in bgm_by_title.items():
         mal_ids = mal_by_title.get(key)
         if not mal_ids:
@@ -388,6 +432,57 @@ def match_unmapped_by_title(bangumi_all, rated_bgm_ids, mal, existing_pairs):
         left_counts = Counter(left for left, _ in valid)
         right_counts = Counter(right for _, right in valid)
         for left, right in valid:
+            if left_counts[left] == 1 and right_counts[right] == 1 and left not in used_bgm and right not in used_mal:
+                extra_pairs.append((left, right))
+                used_bgm.add(left)
+                used_mal.add(right)
+
+    # Stage B: partial-title / romanization-vs-kana fallback (e.g., "Rance 〜砂漠のガーディアン〜" vs "ランス ~砂漠のガーディアン~").
+    # Bucket remaining unmapped items by year (allowing +-1 year) and require strong CJK substring overlap
+    # (>= 5 consecutive CJK/kana chars) OR exact YYYY-MM-DD date + similarity >= 0.6.
+    mal_by_year = defaultdict(list)
+    for mal_id, row in mal.items():
+        if mal_id in used_mal:
+            continue
+        if score_value(row.get('mean')) is None or not row.get('num_scoring_users'):
+            continue
+        year = date_year(row.get('start_date'))
+        if year:
+            mal_by_year[year].append(mal_id)
+
+    fuzzy_valid = []
+    for bgm_id in rated_bgm_ids:
+        if bgm_id in used_bgm:
+            continue
+        bgm_row = bangumi_all[bgm_id]
+        bgm_year = date_year(bgm_row.get('date'))
+        if not bgm_year:
+            continue
+        bgm_key = strip_generic_suffix(normalize_title_key(bgm_row.get('name')))
+        if not bgm_key:
+            continue
+        bgm_date = bgm_row.get('date') or ''
+        for y in (bgm_year - 1, bgm_year, bgm_year + 1):
+            for mal_id in mal_by_year.get(y, ()):
+                if mal_id in used_mal:
+                    continue
+                mal_row = mal[mal_id]
+                if combine(bgm_row, mal_row) is None:
+                    continue
+                alt = mal_row.get('alternative_titles') or {}
+                mal_ja_key = strip_generic_suffix(normalize_title_key(alt.get('ja') or mal_row.get('title')))
+                if not mal_ja_key:
+                    continue
+                cjk_overlap, cjk_ratio = cjk_overlap_stats(bgm_key, mal_ja_key)
+                same_exact_date = len(bgm_date) == 10 and bgm_date == (mal_row.get('start_date') or '')
+                sim = SequenceMatcher(None, bgm_key, mal_ja_key).ratio()
+                if (cjk_overlap >= 5 and cjk_ratio >= 0.5) or (same_exact_date and sim >= 0.6):
+                    fuzzy_valid.append((bgm_id, mal_id))
+
+    if fuzzy_valid:
+        left_counts = Counter(left for left, _ in fuzzy_valid)
+        right_counts = Counter(right for _, right in fuzzy_valid)
+        for left, right in fuzzy_valid:
             if left_counts[left] == 1 and right_counts[right] == 1 and left not in used_bgm and right not in used_mal:
                 extra_pairs.append((left, right))
                 used_bgm.add(left)
@@ -431,8 +526,14 @@ def combine(left, right, reasons=None):
         return None
     alternative = right.get('alternative_titles') or {}
     title = left.get('name_cn') or left.get('name') or right['title']
-    aliases = sorted({text for text in [left.get('name'), right.get('title'), alternative.get('en'),
-                                      alternative.get('ja'), *(alternative.get('synonyms') or [])] if text and text != title})
+    aliases = sorted({text for text in [
+        left.get('name'),
+        *(left.get('aliases') or []),
+        right.get('title'),
+        alternative.get('en'),
+        alternative.get('ja'),
+        *(alternative.get('synonyms') or []),
+    ] if text and text != title})
     return {'bangumi_id': left['id'], 'mal_id': right['id'], 'title': title, 'aliases': aliases,
             'date': bgm_date or mal_date or '', 'format': right.get('media_type') or 'unknown',
             'bangumi_score': bgm_score, 'mal_score': mal_score,
@@ -445,6 +546,7 @@ def matches_scope(data):
                 and data.get('includes_mal_nsfw') is True
                 and data.get('secondary_title_matched') is True
                 and data.get('conflict_disambiguated') is True
+                and data.get('includes_bgm_aliases') is True
                 and data.get('bangumi_candidates', 0) > 0
                 and data.get('mal_candidates', 0) > 0 and data.get('entries'))
 
@@ -496,6 +598,7 @@ def update(client_id):
         'includes_mal_nsfw': True,
         'secondary_title_matched': True,
         'conflict_disambiguated': True,
+        'includes_bgm_aliases': True,
         'entries': entries,
     }
     write_dataset(data)

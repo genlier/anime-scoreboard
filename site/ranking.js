@@ -2,6 +2,10 @@ const PAGE_SIZE = 40;
 const countFormat = new Intl.NumberFormat('zh-CN');
 const displayFormats = {tv: 'TV', movie: '剧场版', ova: 'OVA', ona: 'ONA', special: '特别篇', tv_special: 'TV 特别篇', music: '音乐', unknown: ''};
 
+export function totalVotes(entry) {
+  return entry.bangumi_votes + entry.mal_votes;
+}
+
 export function weightedScore(entry, weight, mode = 'custom') {
   if (mode === 'votes') {
     const {bangumi_score: bgm, mal_score: mal, bangumi_votes: bgmVotes, mal_votes: malVotes} = entry;
@@ -32,13 +36,23 @@ function matchesDateRange(date, startDate, endDate) {
 }
 
 export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate, minVotes = 0}) {
-  const byScore = (a, b) => b.score - a.score || a.entry.bangumi_id - b.entry.bangumi_id;
+  const byScore = (a, b) => {
+    if (Math.abs(b.score - a.score) > 1e-9) return b.score - a.score;
+    if (Math.abs(b.voteScore - a.voteScore) > 1e-9) return b.voteScore - a.voteScore;
+    if (b.totalVotes !== a.totalVotes) return b.totalVotes - a.totalVotes;
+    return a.entry.bangumi_id - b.entry.bangumi_id;
+  };
   const threshold = Math.max(0, Number(minVotes) || 0);
   const terms = normalize(query).split(' ').filter(Boolean);
   const eligible = threshold > 0
     ? entries.filter(entry => entry.bangumi_votes >= threshold && entry.mal_votes >= threshold)
     : entries;
-  const ranked = eligible.map(entry => ({entry, score: weightedScore(entry, weight, mode)})).sort(byScore);
+  const ranked = eligible.map(entry => ({
+    entry,
+    score: weightedScore(entry, weight, mode),
+    voteScore: weightedScore(entry, weight, 'votes'),
+    totalVotes: totalVotes(entry),
+  })).sort(byScore);
   ranked.forEach((item, index) => { item.rank = index + 1; });
   const matching = ranked.filter(({entry}) => {
     if (year && !entry.date.startsWith(year)) return false;
@@ -46,7 +60,12 @@ export function selectEntries(entries, {query, year, order, weight, mode, startD
     const titles = normalize([entry.title, ...entry.aliases].join(' '));
     return terms.every(term => titles.includes(term));
   });
-  if (order === 'oldest' || order === 'newest') {
+  if (order === 'votes-desc' || order === 'votes-asc') {
+    matching.sort((a, b) => {
+      const diff = a.totalVotes - b.totalVotes;
+      return (order === 'votes-desc' ? -diff : diff) || byScore(a, b);
+    });
+  } else if (order === 'oldest' || order === 'newest') {
     matching.sort((a, b) => {
       if (!a.entry.date || !b.entry.date) return Number(!a.entry.date) - Number(!b.entry.date) || byScore(a, b);
       const byDate = a.entry.date.localeCompare(b.entry.date);
