@@ -35,7 +35,17 @@ function matchesDateRange(date, startDate, endDate) {
   return (!startDate || earliest >= startDate) && (!endDate || latest <= endDate);
 }
 
-export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate, minVotes = 0}) {
+export function compileQueryRegex(query) {
+  const trimmed = query.trim();
+  if (!trimmed) return {regex: null, error: null};
+  try {
+    return {regex: new RegExp(trimmed, 'iu'), error: null};
+  } catch (error) {
+    return {regex: null, error: error instanceof Error ? error.message : 'Invalid regex'};
+  }
+}
+
+export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate, minVotes = 0, useRegex = false}) {
   const byScore = (a, b) => {
     if (Math.abs(b.score - a.score) > 1e-9) return b.score - a.score;
     if (Math.abs(b.voteScore - a.voteScore) > 1e-9) return b.voteScore - a.voteScore;
@@ -43,7 +53,13 @@ export function selectEntries(entries, {query, year, order, weight, mode, startD
     return a.entry.bangumi_id - b.entry.bangumi_id;
   };
   const threshold = Math.max(0, Number(minVotes) || 0);
-  const terms = normalize(query).split(' ').filter(Boolean);
+  let regex = null;
+  if (useRegex && query.trim()) {
+    const compiled = compileQueryRegex(query);
+    if (compiled.error) return [];
+    regex = compiled.regex;
+  }
+  const terms = useRegex ? [] : normalize(query).split(' ').filter(Boolean);
   const eligible = threshold > 0
     ? entries.filter(entry => entry.bangumi_votes >= threshold && entry.mal_votes >= threshold)
     : entries;
@@ -57,6 +73,11 @@ export function selectEntries(entries, {query, year, order, weight, mode, startD
   const matching = ranked.filter(({entry}) => {
     if (year && !entry.date.startsWith(year)) return false;
     if (!matchesDateRange(entry.date, startDate, endDate)) return false;
+    if (regex) {
+      const names = [entry.title, ...entry.aliases];
+      return names.some(name => regex.test(name));
+    }
+    if (!terms.length) return true;
     const titles = normalize([entry.title, ...entry.aliases].join(' '));
     return terms.every(term => titles.includes(term));
   });
@@ -118,6 +139,7 @@ function savePreference(key, value) {
 async function init() {
   const element = id => document.getElementById(id);
   const query = element('query');
+  const regexToggle = element('regex-toggle');
   const year = element('year');
   const order = element('order');
   const startDate = element('start-date');
@@ -143,6 +165,7 @@ async function init() {
   mode.value = readPreference('weight-mode') === 'votes' ? 'votes' : 'custom';
   const storedMinVotes = readPreference('min-votes');
   minVotes.value = /^\d+$/.test(storedMinVotes) ? storedMinVotes : '0';
+  let useRegex = readPreference('query-regex') === 'true';
 
   function currentMinVotes() {
     const parsed = Number.parseInt(minVotes.value, 10);
@@ -152,6 +175,8 @@ async function init() {
   function render() {
     const ratio = Number(weight.value);
     const threshold = currentMinVotes();
+    regexToggle.setAttribute('aria-pressed', String(useRegex));
+    query.placeholder = useRegex ? '输入正则表达式（如 ^猎人$|海贼王）' : '输入中文、日文或英文片名';
     element('bangumi-weight').textContent = `${ratio}%`;
     element('mal-weight').textContent = `${100 - ratio}%`;
     weight.setAttribute('aria-valuetext', `Bangumi ${ratio}%，MyAnimeList ${100 - ratio}%`);
@@ -162,9 +187,12 @@ async function init() {
     }
     const invalidRange = Boolean(startDate.value && endDate.value && startDate.value > endDate.value);
     endDate.setAttribute('aria-invalid', String(invalidRange));
-    const filtered = invalidRange ? [] : selectEntries(entries, {
+    const regexCheck = useRegex ? compileQueryRegex(query.value) : {regex: null, error: null};
+    const invalidRegex = Boolean(regexCheck.error);
+    query.setAttribute('aria-invalid', String(invalidRegex));
+    const filtered = (invalidRange || invalidRegex) ? [] : selectEntries(entries, {
       query: query.value, year: year.value, order: order.value, weight: ratio, mode: mode.value,
-      startDate: startDate.value, endDate: endDate.value, minVotes: threshold
+      startDate: startDate.value, endDate: endDate.value, minVotes: threshold, useRegex
     });
     totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
     page = Math.min(Math.max(0, page), totalPages - 1);
@@ -172,7 +200,8 @@ async function init() {
     count.textContent = entries.length ? `显示 ${countFormat.format(filtered.length)} / ${countFormat.format(entries.length)} 部${thresholdNote}` : '暂无榜单';
     table.hidden = filtered.length === 0;
     message.hidden = filtered.length > 0;
-    message.textContent = invalidRange ? '结束日期不能早于起始日期。' :
+    message.textContent = invalidRegex ? '正则表达式语法无效，请检查括号或转义字符。' :
+      invalidRange ? '结束日期不能早于起始日期。' :
       (entries.length ? '没有符合当前筛选条件的动画。' : state);
     rows.replaceChildren(...filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).map(row));
     pagination.hidden = totalPages < 2;
@@ -212,6 +241,11 @@ async function init() {
   }
 
   query.addEventListener('input', rerenderFirstPage);
+  regexToggle.addEventListener('click', () => {
+    useRegex = !useRegex;
+    savePreference('query-regex', String(useRegex));
+    rerenderFirstPage();
+  });
   year.addEventListener('change', rerenderFirstPage);
   startDate.addEventListener('input', rerenderFirstPage);
   endDate.addEventListener('input', rerenderFirstPage);

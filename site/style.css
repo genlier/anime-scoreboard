@@ -35,6 +35,9 @@ h1 { font-family: Georgia, 'Songti SC', SimSun, serif; margin: 0; font-size: cla
 .control-heading, .weight-ends { display: flex; justify-content: space-between; gap: 10px; align-items: center; }
 .controls label { display: block; font-weight: 650; font-size: .85rem; }
 .control-heading button { background: transparent; color: var(--accent); border: 1px solid var(--line); border-radius: 4px; padding: 1px 8px; font-size: .78rem; }
+.control-heading button.toggle-btn { color: var(--muted); }
+.control-heading button.toggle-btn[aria-pressed='true'] { background: var(--accent); color: var(--white); border-color: var(--accent); }
+input[aria-invalid='true'] { border-color: #b43c32; }
 .weight-ends { margin-top: 8px; color: var(--muted); font-size: .78rem; }
 .weight-ends strong { color: var(--ink); font-variant-numeric: tabular-nums; }
 input[type='range'] { accent-color: var(--accent); display: block; width: 100%; margin: 8px 0 0; }

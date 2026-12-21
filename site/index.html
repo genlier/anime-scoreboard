@@ -45,7 +45,10 @@
       </div>
       <div class="filters">
         <div class="search-field">
-          <label for="query">片名搜索</label>
+          <div class="control-heading">
+            <label for="query">片名搜索</label>
+            <button id="regex-toggle" type="button" class="toggle-btn" aria-pressed="false" title="启用正则表达式匹配主标题与别名（不区分大小写）">正则</button>
+          </div>
           <input id="query" type="search" placeholder="输入中文、日文或英文片名" autocomplete="off">
         </div>
         <div><label for="year">播出年份</label><select id="year"><option value="">全部年份</option></select></div>
