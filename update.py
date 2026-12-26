@@ -137,7 +137,7 @@ def normalize_archive_subject(raw):
         'platform': str(raw.get('platform') or '').strip(),
         'date': raw.get('date') or '',
         'eps': parse_archive_eps(infobox),
-        'nsfw': bool(raw.get('nsfw')),
+        'nsfw': bool(raw['nsfw']) if raw.get('nsfw') is not None else None,
         'rating': {
             'score': raw.get('score'),
             'total': total,
@@ -146,7 +146,7 @@ def normalize_archive_subject(raw):
     }
 
 
-def load_bangumi_archive(api):
+def load_bangumi_archive(api, *, include_episodes=True):
     meta = api.get(BANGUMI_ARCHIVE_LATEST, min_delay=0)
     url = meta.get('browser_download_url') or ''
     if not url.startswith('https://github.com/bangumi/Archive/'):
@@ -187,7 +187,7 @@ def load_bangumi_archive(api):
                             nsfw_count += 1
 
             episode_member = next((name for name in names if name.endswith('episode.jsonlines')), None)
-            if episode_member:
+            if include_episodes and episode_member:
                 main_counts = Counter()
                 sp_counts = Counter()
                 with zf.open(episode_member) as stream:
@@ -641,7 +641,8 @@ def combine(left, right, reasons=None, *, allow_date_ep_fallback=True):
     return {'bangumi_id': left['id'], 'mal_id': right['id'], 'title': title, 'aliases': aliases,
             'date': bgm_date or mal_date or '', 'format': right.get('media_type') or 'unknown',
             'bangumi_score': bgm_score, 'mal_score': mal_score,
-            'bangumi_votes': rating['total'], 'mal_votes': right['num_scoring_users']}
+            'bangumi_votes': rating['total'], 'mal_votes': right['num_scoring_users'],
+            'bangumi_nsfw': left.get('nsfw')}
 
 
 def matches_scope(data):
@@ -661,6 +662,27 @@ def write_dataset(data):
     temporary = destination.with_suffix('.tmp')
     temporary.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')) + '\n', encoding='utf-8')
     temporary.replace(destination)
+
+
+def needs_bangumi_nsfw(data):
+    return any('bangumi_nsfw' not in entry for entry in data.get('entries', []))
+
+
+def backfill_bangumi_nsfw():
+    data = json.loads((ROOT / 'site' / 'data.json').read_text(encoding='utf-8'))
+    if not matches_scope(data):
+        raise RuntimeError('No complete published ranking snapshot to backfill.')
+    if not needs_bangumi_nsfw(data):
+        return
+    subjects, _ = load_bangumi_archive(Api(''), include_episodes=False)
+    for entry in data['entries']:
+        if 'bangumi_nsfw' not in entry:
+            entry['bangumi_nsfw'] = subjects.get(entry['bangumi_id'], {}).get('nsfw')
+    counts = Counter(entry['bangumi_nsfw'] for entry in data['entries'])
+    if not counts[True] and not counts[False]:
+        raise RuntimeError('The archive did not provide any Bangumi NSFW flags for the snapshot.')
+    write_dataset(data)
+    print(f'Bangumi NSFW flags: {counts[True]} marked, {counts[False]} unmarked, {counts[None]} unknown.', flush=True)
 
 
 def update(client_id):
@@ -712,6 +734,14 @@ def update(client_id):
 
 
 if __name__ == '__main__':
+    import sys
+
+    if sys.argv[1:] == ['--backfill-nsfw']:
+        try:
+            backfill_bangumi_nsfw()
+        except (RuntimeError, KeyError, ValueError, TypeError) as error:
+            raise SystemExit(f'Bangumi NSFW backfill failed: {error}') from None
+        raise SystemExit(0)
     client_id = os.environ.get('MAL_CLIENT_ID', '').strip()
     if not client_id:
         raise SystemExit('Set MAL_CLIENT_ID before refreshing the dataset.')

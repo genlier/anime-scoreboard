@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       refresh_data:
-        description: '重新抓取评分数据（取消勾选则仅更新页面布局，保留现有榜单数据）'
+        description: '重新抓取评分数据（取消勾选则复用评分和配对，发布页面及缺失的标记）'
         type: boolean
         default: true
 
@@ -40,18 +40,25 @@ jobs:
         run: |
           snapshot=$(mktemp)
           live_matches_scope=false
+          needs_nsfw_backfill=false
           if curl -q --noproxy '*' -fsS --max-time 15 "https://genlier.github.io/anime-scoreboard/data.json?rev=$GITHUB_SHA" -o "$snapshot" \
             && python -c 'import json, sys; from update import matches_scope; sys.exit(not matches_scope(json.load(open(sys.argv[1], encoding="utf-8"))))' "$snapshot"; then
             live_matches_scope=true
+            if python -c 'import json, sys; from update import needs_bangumi_nsfw; sys.exit(not needs_bangumi_nsfw(json.load(open(sys.argv[1], encoding="utf-8"))))' "$snapshot"; then
+              needs_nsfw_backfill=true
+            fi
           fi
 
           if [[ "$live_matches_scope" == true ]] && (
             ( [[ "$GITHUB_EVENT_NAME" == push && -n "$BEFORE_SHA" ]] \
-              && git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- update.py site/data.json ) \
+              && ( [[ "$needs_nsfw_backfill" == true ]] || git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- update.py site/data.json )) \
             || [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${{ inputs.refresh_data }}" == "false" ]]
           ); then
             cp "$snapshot" site/data.json
-            echo 'Score collector unchanged; retaining the last complete snapshot.'
+            echo 'Retaining scores and matches from the last complete snapshot.'
+            if [[ "$needs_nsfw_backfill" == true ]]; then
+              python update.py --backfill-nsfw
+            fi
           elif [[ -z "$MAL_CLIENT_ID" ]]; then
             echo '::error::Set MAL_CLIENT_ID in the repository Actions secrets.'
             exit 1

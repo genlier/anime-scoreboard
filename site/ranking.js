@@ -45,7 +45,8 @@ export function compileQueryRegex(query) {
   }
 }
 
-export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate, minVotes = 0, useRegex = false}) {
+export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate,
+  minVotes = 0, useRegex = false, nsfw = 'all'}) {
   const byScore = (a, b) => {
     if (Math.abs(b.score - a.score) > 1e-9) return b.score - a.score;
     if (Math.abs(b.voteScore - a.voteScore) > 1e-9) return b.voteScore - a.voteScore;
@@ -71,6 +72,8 @@ export function selectEntries(entries, {query, year, order, weight, mode, startD
   })).sort(byScore);
   ranked.forEach((item, index) => { item.rank = index + 1; });
   const matching = ranked.filter(({entry}) => {
+    if (nsfw === 'only' && entry.bangumi_nsfw !== true) return false;
+    if (nsfw === 'exclude' && entry.bangumi_nsfw !== false) return false;
     if (year && !entry.date.startsWith(year)) return false;
     if (!matchesDateRange(entry.date, startDate, endDate)) return false;
     if (regex) {
@@ -141,6 +144,7 @@ async function init() {
   const query = element('query');
   const regexToggle = element('regex-toggle');
   const year = element('year');
+  const nsfw = element('bangumi-nsfw');
   const order = element('order');
   const startDate = element('start-date');
   const endDate = element('end-date');
@@ -192,7 +196,7 @@ async function init() {
     query.setAttribute('aria-invalid', String(invalidRegex));
     const filtered = (invalidRange || invalidRegex) ? [] : selectEntries(entries, {
       query: query.value, year: year.value, order: order.value, weight: ratio, mode: mode.value,
-      startDate: startDate.value, endDate: endDate.value, minVotes: threshold, useRegex
+      startDate: startDate.value, endDate: endDate.value, minVotes: threshold, useRegex, nsfw: nsfw.value
     });
     totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
     page = Math.min(Math.max(0, page), totalPages - 1);
@@ -247,6 +251,7 @@ async function init() {
     rerenderFirstPage();
   });
   year.addEventListener('change', rerenderFirstPage);
+  nsfw.addEventListener('change', rerenderFirstPage);
   startDate.addEventListener('input', rerenderFirstPage);
   endDate.addEventListener('input', rerenderFirstPage);
   minVotes.addEventListener('input', changeMinVotes);
@@ -278,6 +283,7 @@ async function init() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     entries = data.entries;
+    nsfw.disabled = !entries.some(entry => typeof entry.bangumi_nsfw === 'boolean');
     element('candidate-limit').textContent = countFormat.format(data.candidate_limit);
     const years = [...new Set(entries.map(entry => entry.date.slice(0, 4)).filter(Boolean))].sort().reverse();
     for (const value of years) year.append(new Option(value, value));
