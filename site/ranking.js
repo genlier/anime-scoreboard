@@ -46,7 +46,7 @@ export function compileQueryRegex(query) {
 }
 
 export function selectEntries(entries, {query, year, order, weight, mode, startDate, endDate,
-  minVotes = 0, useRegex = false, nsfw = 'all'}) {
+  minVotes = 0, useRegex = false, nsfw = 'all', malGenreFilters = {}}) {
   const byScore = (a, b) => {
     if (Math.abs(b.score - a.score) > 1e-9) return b.score - a.score;
     if (Math.abs(b.voteScore - a.voteScore) > 1e-9) return b.voteScore - a.voteScore;
@@ -61,6 +61,8 @@ export function selectEntries(entries, {query, year, order, weight, mode, startD
     regex = compiled.regex;
   }
   const terms = useRegex ? [] : normalize(query).split(' ').filter(Boolean);
+  const includedGenres = Object.keys(malGenreFilters).filter(name => malGenreFilters[name] === 'only');
+  const excludedGenres = Object.keys(malGenreFilters).filter(name => malGenreFilters[name] === 'exclude');
   const eligible = threshold > 0
     ? entries.filter(entry => entry.bangumi_votes >= threshold && entry.mal_votes >= threshold)
     : entries;
@@ -74,6 +76,12 @@ export function selectEntries(entries, {query, year, order, weight, mode, startD
   const matching = ranked.filter(({entry}) => {
     if (nsfw === 'only' && entry.bangumi_nsfw !== true) return false;
     if (nsfw === 'exclude' && entry.bangumi_nsfw !== false) return false;
+    if (includedGenres.length || excludedGenres.length) {
+      const genres = entry.mal_content_genres;
+      if (!Array.isArray(genres)) return false;
+      if (excludedGenres.some(name => genres.includes(name))) return false;
+      if (includedGenres.length && !includedGenres.some(name => genres.includes(name))) return false;
+    }
     if (year && !entry.date.startsWith(year)) return false;
     if (!matchesDateRange(entry.date, startDate, endDate)) return false;
     if (regex) {
@@ -145,6 +153,7 @@ async function init() {
   const regexToggle = element('regex-toggle');
   const year = element('year');
   const nsfw = element('bangumi-nsfw');
+  const genreSelectors = [...document.querySelectorAll('[data-mal-genre]')];
   const order = element('order');
   const startDate = element('start-date');
   const endDate = element('end-date');
@@ -196,7 +205,8 @@ async function init() {
     query.setAttribute('aria-invalid', String(invalidRegex));
     const filtered = (invalidRange || invalidRegex) ? [] : selectEntries(entries, {
       query: query.value, year: year.value, order: order.value, weight: ratio, mode: mode.value,
-      startDate: startDate.value, endDate: endDate.value, minVotes: threshold, useRegex, nsfw: nsfw.value
+      startDate: startDate.value, endDate: endDate.value, minVotes: threshold, useRegex, nsfw: nsfw.value,
+      malGenreFilters: Object.fromEntries(genreSelectors.map(select => [select.dataset.malGenre, select.value]))
     });
     totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
     page = Math.min(Math.max(0, page), totalPages - 1);
@@ -252,6 +262,7 @@ async function init() {
   });
   year.addEventListener('change', rerenderFirstPage);
   nsfw.addEventListener('change', rerenderFirstPage);
+  for (const select of genreSelectors) select.addEventListener('change', rerenderFirstPage);
   startDate.addEventListener('input', rerenderFirstPage);
   endDate.addEventListener('input', rerenderFirstPage);
   minVotes.addEventListener('input', changeMinVotes);
@@ -284,6 +295,8 @@ async function init() {
     const data = await response.json();
     entries = data.entries;
     nsfw.disabled = !entries.some(entry => typeof entry.bangumi_nsfw === 'boolean');
+    const hasMalGenres = entries.some(entry => Array.isArray(entry.mal_content_genres));
+    for (const select of genreSelectors) select.disabled = !hasMalGenres;
     element('candidate-limit').textContent = countFormat.format(data.candidate_limit);
     const years = [...new Set(entries.map(entry => entry.date.slice(0, 4)).filter(Boolean))].sort().reverse();
     for (const value of years) year.append(new Option(value, value));

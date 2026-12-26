@@ -43,6 +43,8 @@ input[aria-invalid='true'] { border-color: #b43c32; }
 input[type='range'] { accent-color: var(--accent); display: block; width: 100%; margin: 8px 0 0; }
 .filters { display: grid; grid-template-columns: minmax(150px, 1.45fr) minmax(104px, .7fr) minmax(158px, 1fr); align-items: center; gap: 12px; }
 .nsfw-field { grid-column: 1 / -1; max-width: 16rem; }
+.mal-genres { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 12px; min-width: 0; margin: 0; padding: 8px 12px 12px; border: 1px solid var(--line); border-radius: 6px; }
+.mal-genres legend { padding-inline: 4px; font-size: .85rem; font-weight: 650; }
 .date-range { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .min-votes-field { grid-column: 1 / -1; }
 .vote-presets { display: flex; flex-wrap: wrap; gap: 6px; }

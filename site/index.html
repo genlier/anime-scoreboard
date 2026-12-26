@@ -71,6 +71,18 @@
             <option value="exclude">排除 NSFW</option>
           </select>
         </div>
+        <fieldset class="mal-genres">
+          <legend>MAL 分类</legend>
+          <div><label for="mal-ecchi">Ecchi</label><select id="mal-ecchi" data-mal-genre="ecchi" disabled>
+            <option value="all">不限</option><option value="only">仅看</option><option value="exclude">排除</option>
+          </select></div>
+          <div><label for="mal-erotica">Erotica</label><select id="mal-erotica" data-mal-genre="erotica" disabled>
+            <option value="all">不限</option><option value="only">仅看</option><option value="exclude">排除</option>
+          </select></div>
+          <div><label for="mal-hentai">Hentai</label><select id="mal-hentai" data-mal-genre="hentai" disabled>
+            <option value="all">不限</option><option value="only">仅看</option><option value="exclude">排除</option>
+          </select></div>
+        </fieldset>
         <div class="min-votes-field">
           <div class="control-heading">
             <label for="min-votes">最少评分人数（两站均需达到）</label>

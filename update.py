@@ -21,7 +21,8 @@ MAL = 'https://api.myanimelist.net/v2'
 JIKAN = 'https://api.jikan.moe/v4'
 MAPPING = 'https://rhilip.github.io/BangumiExtLinker/data/anime_map.json'
 POOL_SIZE = 40_000
-MAL_FIELDS = 'mean,num_scoring_users,alternative_titles,start_date,media_type,num_episodes,status,nsfw'
+MAL_FIELDS = 'mean,num_scoring_users,alternative_titles,start_date,media_type,num_episodes,status,nsfw,genres'
+MAL_CONTENT_GENRES = ('ecchi', 'erotica', 'hentai')
 
 
 class ApiStatusError(RuntimeError):
@@ -214,22 +215,23 @@ def load_bangumi_archive(api, *, include_episodes=True):
         return all_anime, rated_ids
 
 
-def mal_ranking_page(api, offset, size, include_nsfw=True, ranking_type='all'):
-    params = {'ranking_type': ranking_type, 'limit': size, 'offset': offset, 'fields': MAL_FIELDS}
+def mal_ranking_page(api, offset, size, include_nsfw=True, ranking_type='all', fields=MAL_FIELDS):
+    params = {'ranking_type': ranking_type, 'limit': size, 'offset': offset, 'fields': fields}
     if include_nsfw:
         params['nsfw'] = 'true'
     query = urlencode(params)
     return api.get(f'{MAL}/anime/ranking?{query}')['data']
 
 
-def ranked_mal_by_type(api, ranking_type, limit_total=POOL_SIZE, include_nsfw=True):
+def ranked_mal_by_type(api, ranking_type, limit_total=POOL_SIZE, include_nsfw=True, fields=MAL_FIELDS):
     mal = {}
     page_size = min(500, limit_total)
     offset = 0
     while offset < limit_total:
         size = min(page_size, limit_total - offset)
         try:
-            page = mal_ranking_page(api, offset, size, include_nsfw=include_nsfw, ranking_type=ranking_type)
+            page = mal_ranking_page(api, offset, size, include_nsfw=include_nsfw, ranking_type=ranking_type,
+                                    fields=fields)
         except ApiStatusError as error:
             if error.status == b'400' and page_size > 100:
                 page_size = 100
@@ -248,6 +250,14 @@ def ranked_mal_by_type(api, ranking_type, limit_total=POOL_SIZE, include_nsfw=Tr
             break
     print(f'MyAnimeList ({ranking_type}, nsfw={include_nsfw}): fetched {len(mal)} entries.', flush=True)
     return mal
+
+
+def mal_content_genres(row):
+    genres = row.get('genres')
+    if not isinstance(genres, list):
+        return None
+    names = {str(genre.get('name', '')).strip().casefold() for genre in genres if isinstance(genre, dict)}
+    return [name for name in MAL_CONTENT_GENRES if name in names]
 
 
 def normalize_jikan(payload):
@@ -284,6 +294,8 @@ def normalize_jikan(payload):
         'media_type': type_map.get(row.get('type') or '', 'unknown'),
         'num_episodes': row.get('episodes'),
         'status': status_map.get(row.get('status') or '', 'unknown'),
+        'genres': (row['genres'] + row['explicit_genres']
+                   if isinstance(row.get('genres'), list) and isinstance(row.get('explicit_genres'), list) else None),
     }
 
 
@@ -642,7 +654,7 @@ def combine(left, right, reasons=None, *, allow_date_ep_fallback=True):
             'date': bgm_date or mal_date or '', 'format': right.get('media_type') or 'unknown',
             'bangumi_score': bgm_score, 'mal_score': mal_score,
             'bangumi_votes': rating['total'], 'mal_votes': right['num_scoring_users'],
-            'bangumi_nsfw': left.get('nsfw')}
+            'bangumi_nsfw': left.get('nsfw'), 'mal_content_genres': mal_content_genres(right)}
 
 
 def matches_scope(data):
@@ -668,10 +680,23 @@ def needs_bangumi_nsfw(data):
     return any('bangumi_nsfw' not in entry for entry in data.get('entries', []))
 
 
-def backfill_bangumi_nsfw():
+def needs_mal_genres(data):
+    return any('mal_content_genres' not in entry for entry in data.get('entries', []))
+
+
+def snapshot_needs_metadata(data):
+    return needs_bangumi_nsfw(data) or needs_mal_genres(data)
+
+
+def read_snapshot():
     data = json.loads((ROOT / 'site' / 'data.json').read_text(encoding='utf-8'))
     if not matches_scope(data):
         raise RuntimeError('No complete published ranking snapshot to backfill.')
+    return data
+
+
+def backfill_bangumi_nsfw():
+    data = read_snapshot()
     if not needs_bangumi_nsfw(data):
         return
     subjects, _ = load_bangumi_archive(Api(''), include_episodes=False)
@@ -683,6 +708,40 @@ def backfill_bangumi_nsfw():
         raise RuntimeError('The archive did not provide any Bangumi NSFW flags for the snapshot.')
     write_dataset(data)
     print(f'Bangumi NSFW flags: {counts[True]} marked, {counts[False]} unmarked, {counts[None]} unknown.', flush=True)
+
+
+def read_mal_client_id():
+    client_id = os.environ.get('MAL_CLIENT_ID', '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', client_id):
+        raise RuntimeError('Set MAL_CLIENT_ID to the official API client ID.')
+    return client_id
+
+
+def backfill_mal_genres():
+    data = read_snapshot()
+    if not needs_mal_genres(data):
+        return
+    pending = {entry['mal_id'] for entry in data['entries'] if 'mal_content_genres' not in entry}
+    found = {}
+    api = Api(read_mal_client_id())
+    for ranking_type in ('all', 'bypopularity'):
+        rows = ranked_mal_by_type(api, ranking_type, fields='genres')
+        for mal_id in pending.intersection(rows):
+            genres = mal_content_genres(rows[mal_id])
+            if genres is not None:
+                found[mal_id] = genres
+        pending.difference_update(found)
+        if not pending:
+            break
+    if not found:
+        raise RuntimeError('MAL did not return the genres field for any matched anime in the snapshot.')
+    for entry in data['entries']:
+        if 'mal_content_genres' not in entry:
+            entry['mal_content_genres'] = found.get(entry['mal_id'])
+    counts = Counter(genre for entry in data['entries'] for genre in entry['mal_content_genres'] or [])
+    unknown = sum(entry['mal_content_genres'] is None for entry in data['entries'])
+    write_dataset(data)
+    print(f'MAL genres: {dict(counts)}, {unknown} unknown.', flush=True)
 
 
 def update(client_id):
@@ -736,18 +795,12 @@ def update(client_id):
 if __name__ == '__main__':
     import sys
 
-    if sys.argv[1:] == ['--backfill-nsfw']:
-        try:
-            backfill_bangumi_nsfw()
-        except (RuntimeError, KeyError, ValueError, TypeError) as error:
-            raise SystemExit(f'Bangumi NSFW backfill failed: {error}') from None
-        raise SystemExit(0)
-    client_id = os.environ.get('MAL_CLIENT_ID', '').strip()
-    if not client_id:
-        raise SystemExit('Set MAL_CLIENT_ID before refreshing the dataset.')
-    if not re.fullmatch(r'[A-Za-z0-9_-]{16,128}', client_id):
-        raise SystemExit('MAL_CLIENT_ID does not look like an API client ID.')
     try:
-        update(client_id)
+        if sys.argv[1:] in (['--backfill-nsfw'], ['--backfill-metadata']):
+            backfill_bangumi_nsfw()
+            if sys.argv[1:] == ['--backfill-metadata']:
+                backfill_mal_genres()
+        else:
+            update(read_mal_client_id())
     except (RuntimeError, KeyError, ValueError, TypeError) as error:
         raise SystemExit(f'Update failed: {error}') from None
